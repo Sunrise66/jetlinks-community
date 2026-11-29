@@ -42,7 +42,6 @@ import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
-import javax.annotation.Nonnull;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import java.io.Serializable;
@@ -51,9 +50,11 @@ import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalUnit;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import javax.annotation.Nonnull;
 
 @Getter
 @Setter
@@ -378,7 +379,7 @@ public class TimerSpec implements Serializable {
         return (time) -> {
             Duration duration;
             do {
-                duration = Duration.between(time, time = it.next());
+                duration = Duration.between(time, it.next());
             }
             while (duration.toMillis() < 0);
             return duration;
@@ -672,7 +673,14 @@ public class TimerSpec implements Serializable {
     }
 
     public Flux<Long> flux(Scheduler scheduler) {
-        return new TimerFlux(nextDurationBuilder(), scheduler);
+        return new TimerFlux<>(nextDurationBuilder(), scheduler, (index, scheduledAt) -> index);
+    }
+
+    public Flux<Tick> scheduledTicks() {
+        return new TimerFlux<>(nextDurationBuilder(), Schedulers.parallel(), Tick::new);
+    }
+
+    public record Tick(long index, long scheduledAtMillis) {
     }
 
     @Override
@@ -778,31 +786,35 @@ public class TimerSpec implements Serializable {
     }
 
     @AllArgsConstructor
-    static class TimerFlux extends Flux<Long> {
+    static class TimerFlux<T> extends Flux<T> {
         final Function<ZonedDateTime, Duration> spec;
         final Scheduler scheduler;
+        final BiFunction<Long, Long, T> mapper;
 
         @Override
-        public void subscribe(@Nonnull CoreSubscriber<? super Long> coreSubscriber) {
+        public void subscribe(@Nonnull CoreSubscriber<? super T> coreSubscriber) {
 
-            TimerSubscriber subscriber = new TimerSubscriber(spec, scheduler, coreSubscriber);
+            TimerSubscriber<T> subscriber = new TimerSubscriber<>(spec, scheduler, coreSubscriber, mapper);
             coreSubscriber.onSubscribe(subscriber);
         }
     }
 
-    static class TimerSubscriber implements Subscription {
+    static class TimerSubscriber<T> implements Subscription {
         final Function<ZonedDateTime, Duration> spec;
-        final CoreSubscriber<? super Long> subscriber;
+        final CoreSubscriber<? super T> subscriber;
         final Scheduler scheduler;
+        final BiFunction<Long, Long, T> mapper;
         long count;
         Disposable scheduling;
 
         public TimerSubscriber(Function<ZonedDateTime, Duration> spec,
                                Scheduler scheduler,
-                               CoreSubscriber<? super Long> subscriber) {
+                               CoreSubscriber<? super T> subscriber,
+                               BiFunction<Long, Long, T> mapper) {
             this.scheduler = scheduler;
             this.spec = spec;
             this.subscriber = subscriber;
+            this.mapper = mapper;
         }
 
 
@@ -818,10 +830,10 @@ public class TimerSpec implements Serializable {
             }
         }
 
-        public void onNext() {
+        public void onNext(long scheduledAt) {
 
             if (canSchedule()) {
-                subscriber.onNext(count++);
+                subscriber.onNext(mapper.apply(count++, scheduledAt));
             }
             trySchedule();
         }
@@ -836,7 +848,7 @@ public class TimerSpec implements Serializable {
 
             scheduling = scheduler
                 .schedule(
-                    this::onNext,
+                    () -> onNext(now.plus(delay).toInstant().toEpochMilli()),
                     delay.toMillis(),
                     TimeUnit.MILLISECONDS
                 );

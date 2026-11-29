@@ -17,17 +17,18 @@ package org.jetlinks.community.plugin.context;
 
 import io.opentelemetry.api.common.AttributeKey;
 import lombok.extern.slf4j.Slf4j;
-import org.jetlinks.core.monitor.Monitor;
-import org.jetlinks.plugin.core.PluginScheduler;
+import org.jetlinks.community.lock.ClusterTaskClaims;
 import org.jetlinks.community.TimerSpec;
 import org.jetlinks.community.utils.ReactorUtils;
+import org.jetlinks.core.monitor.Monitor;
+import org.jetlinks.plugin.core.PluginScheduler;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.Map;
 
 /**
  * 支持集群的插件调度器
@@ -43,13 +44,19 @@ public class ClusterPluginScheduler implements PluginScheduler, Disposable {
     private final String pluginId;
 
     private final Monitor monitor;
+    private final ClusterTaskClaims claims;
 
     public ClusterPluginScheduler(String pluginId) {
         this(pluginId, Monitor.noop());
     }
 
     public ClusterPluginScheduler(String pluginId, Monitor monitor) {
+        this(pluginId, monitor, null);
+    }
+
+    public ClusterPluginScheduler(String pluginId, Monitor monitor, ClusterTaskClaims claims) {
         this.pluginId = pluginId;
+        this.claims = claims;
         this.monitor = monitor;
     }
 
@@ -61,8 +68,11 @@ public class ClusterPluginScheduler implements PluginScheduler, Disposable {
     public Disposable interval(String name, Mono<Void> job, String cronExpression, boolean singleton) {
         Mono<Void> wrap = wrapJob(name, job);
 
-        // 🌟企业版支持集群调度.
-        Flux<Long> timer = TimerSpec.cron(cronExpression).flux();
+        TimerSpec spec = TimerSpec.cron(cronExpression);
+        if (singleton && claims != null) {
+            return scheduleSingleton(name, spec.scheduledTicks().map(tick -> tick.scheduledAtMillis() / 1000), wrap);
+        }
+        Flux<Long> timer = spec.flux();
 
         Disposable timerJob = timer
             .onBackpressureDrop(num -> monitor
@@ -107,6 +117,19 @@ public class ClusterPluginScheduler implements PluginScheduler, Disposable {
     public Disposable interval(String name, Mono<Void> job, Duration interval, boolean singleton) {
         Mono<Void> wrap = wrapJob(name, job);
         
+        if (singleton && claims != null) {
+            long period = interval.toMillis();
+            if (period <= 0) {
+                throw new IllegalArgumentException("Cluster singleton interval must be at least 1ms");
+            }
+            Flux<Long> slots = Flux.defer(() -> {
+                long now = System.currentTimeMillis();
+                long first = now / period + 1;
+                return Flux.interval(Duration.ofMillis(first * period - now), interval)
+                    .map(index -> (first + index) * period);
+            });
+            return scheduleSingleton(name, slots, wrap);
+        }
         Flux<Long> timer = Flux.interval(interval);
 
         Disposable timerJob = timer
@@ -123,8 +146,25 @@ public class ClusterPluginScheduler implements PluginScheduler, Disposable {
             })
             .subscribe();
 
-        jobs.put(name, timerJob);
+        ReactorUtils.dispose(jobs.put(name, timerJob));
 
+        return () -> {
+            jobs.remove(name, timerJob);
+            timerJob.dispose();
+        };
+    }
+
+    private Disposable scheduleSingleton(String name, Flux<Long> slots, Mono<Void> job) {
+        Disposable timerJob = slots.onBackpressureDrop()
+            .concatMap(slot -> claims.claim(createJobName(name), slot, Duration.ofMinutes(2))
+                .filter(Boolean::booleanValue)
+                .flatMap(claimed -> job)
+                .onErrorResume(error -> {
+                    monitor.logger().warn("could not claim plugin job [{}]", name, error);
+                    return Mono.empty();
+                }), 0)
+            .subscribe();
+        ReactorUtils.dispose(jobs.put(name, timerJob));
         return () -> {
             jobs.remove(name, timerJob);
             timerJob.dispose();
