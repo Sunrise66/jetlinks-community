@@ -18,6 +18,8 @@ package org.jetlinks.community.gateway;
 import org.jetlinks.community.gateway.supports.*;
 import org.jetlinks.community.network.channel.ChannelProvider;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.Environment;
+import org.jetlinks.core.event.EventBus;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -30,10 +32,15 @@ public class GatewayConfiguration {
 
     @Bean
     @ConditionalOnBean(DeviceGatewayPropertiesManager.class)
-    public DeviceGatewayManager deviceGatewayManager(ObjectProvider<ChannelProvider> channelProviders,
+    public DefaultDeviceGatewayManager deviceGatewayManager(ObjectProvider<ChannelProvider> channelProviders,
                                                      ObjectProvider<DeviceGatewayProvider> gatewayProviders,
-                                                     DeviceGatewayPropertiesManager propertiesManager) {
-        DefaultDeviceGatewayManager gatewayManager=new DefaultDeviceGatewayManager(propertiesManager);
+                                                     DeviceGatewayPropertiesManager propertiesManager,
+                                                     ObjectProvider<DeviceGatewayRoleFilter> roleFilter,
+                                                     ObjectProvider<EventBus> events, Environment environment) {
+        DefaultDeviceGatewayManager gatewayManager = environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false)
+            ? new ClusterDeviceGatewayManager(propertiesManager, events.getObject(),
+                roleFilter.getIfAvailable(() -> (properties, tags) -> true))
+            : new DefaultDeviceGatewayManager(propertiesManager);
         channelProviders.forEach(gatewayManager::addChannelProvider);
         gatewayProviders.forEach(gatewayManager::addGatewayProvider);
         gatewayProviders.forEach(DeviceGatewayProviders::register);

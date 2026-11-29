@@ -21,6 +21,9 @@ import org.jetlinks.community.network.resource.NetworkResourceUser;
 import org.jetlinks.community.network.resource.cluster.DefaultNetworkResourceManager;
 import org.jetlinks.community.network.resource.cluster.NetworkResourceProperties;
 import org.jetlinks.core.event.EventBus;
+import org.jetlinks.core.rpc.RpcManager;
+import org.springframework.core.env.Environment;
+import org.jetlinks.community.network.resource.cluster.ClusterNetworkResourceManager;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -37,11 +40,12 @@ public class NetworkConfiguration {
 
     @Bean
     public NetworkResourceManager networkResourceManager(NetworkResourceProperties properties,
-                                                         ObjectProvider<NetworkResourceUser> networkResourceUsers) {
-        return new DefaultNetworkResourceManager(properties,
-                                                 networkResourceUsers
-                                                     .stream()
-                                                     .collect(Collectors.toList()));
+                                                         ObjectProvider<NetworkResourceUser> networkResourceUsers,
+                                                         ObjectProvider<RpcManager> rpc, Environment environment) {
+        var users = networkResourceUsers.orderedStream().toList();
+        return environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false)
+            ? new ClusterNetworkResourceManager(properties, users, rpc.getObject())
+            : new DefaultNetworkResourceManager(properties, users);
     }
 
     @Bean

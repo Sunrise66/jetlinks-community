@@ -67,6 +67,10 @@ public interface DeviceGatewayManager {
      */
     Mono<Void> start(String id);
 
+    default Mono<Void> pause(String id) {
+        return getGateway(id).flatMap(DeviceGateway::pause);
+    }
+
     /**
      * 重新加载当前节点的网关
      *

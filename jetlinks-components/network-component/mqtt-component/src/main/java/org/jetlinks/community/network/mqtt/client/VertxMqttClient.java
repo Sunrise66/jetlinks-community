@@ -38,6 +38,7 @@ import reactor.util.function.Tuple3;
 import reactor.util.function.Tuples;
 
 import java.util.List;
+import java.util.StringJoiner;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -65,6 +66,10 @@ public class VertxMqttClient implements MqttClient {
     //订阅前缀
     @Setter
     private String topicPrefix;
+    @Setter
+    private boolean clusterMode;
+    @Setter
+    private String sharedGroup;
 
     public void setLoading(boolean loading) {
         this.loading = loading;
@@ -95,10 +100,11 @@ public class VertxMqttClient implements MqttClient {
             .closeHandler(nil -> log.debug("mqtt client [{}] closed", id))
             .publishHandler(msg -> {
                 try {
+                    String topic = clusterMode ? parseTopic(msg.topicName()) : msg.topicName();
                     MqttMessage mqttMessage = SimpleMqttMessage
                         .builder()
                         .messageId(msg.messageId())
-                        .topic(msg.topicName())
+                        .topic(topic)
                         .payload(msg.payload().getByteBuf())
                         .dup(msg.isDup())
                         .retain(msg.isRetain())
@@ -107,7 +113,7 @@ public class VertxMqttClient implements MqttClient {
                         .build();
                     log.debug("handle mqtt message \n{}", mqttMessage);
                     subscriber
-                        .findTopic(msg.topicName().replace("#", "**").replace("+", "*"))
+                        .findTopic(topicKey(topic))
                         .flatMapIterable(Topic::getSubscribers)
                         .subscribe(sink -> {
                             try {
@@ -146,6 +152,13 @@ public class VertxMqttClient implements MqttClient {
     }
 
     protected String parseTopic(String topic) {
+        if (clusterMode) {
+            if (topic.startsWith("$share/")) {
+                int end = topic.indexOf('/', "$share/".length());
+                return end < 0 ? topic : topic.substring(end + 1);
+            }
+            return topic.startsWith("$queue/") ? topic.substring("$queue/".length()) : topic;
+        }
         //适配emqx共享订阅
         if (topic.startsWith("$share")) {
             topic = Stream.of(topic.split("/"))
@@ -162,10 +175,46 @@ public class VertxMqttClient implements MqttClient {
 
     //获取完整的topic
     protected String getCompleteTopic(String topic) {
-        if (StringUtils.isEmpty(topicPrefix)) {
+        if (!clusterMode) {
+            return StringUtils.isEmpty(topicPrefix) ? topic : topicPrefix.concat(topic);
+        }
+        if (isShared(topic)) {
             return topic;
         }
-        return topicPrefix.concat(topic);
+        String filter = topic;
+        if (!StringUtils.isEmpty(topicPrefix)) {
+            if (isShared(topicPrefix) && parseTopic(topicPrefix).isEmpty()) {
+                return topicPrefix + topic;
+            }
+            if (topicPrefix.endsWith("/") && topic.startsWith("/")) {
+                filter = topicPrefix + topic.substring(1);
+            } else {
+                String separator = topicPrefix.endsWith("/") || topic.startsWith("/") ? "" : "/";
+                filter = topicPrefix + separator + topic;
+            }
+        }
+        return sharedGroup == null || isShared(filter) ? filter : "$share/" + sharedGroup + "/" + filter;
+    }
+
+    private static boolean isShared(String topic) {
+        return topic.startsWith("$share/") || topic.startsWith("$queue/");
+    }
+
+    private String topicKey(String topic) {
+        if (!clusterMode) {
+            return topic.replace("#", "**").replace("+", "*");
+        }
+        // The generic topic trie folds empty levels. MQTT allows empty levels but forbids NUL.
+        StringJoiner key = new StringJoiner("/", "/", "");
+        for (String level : topic.split("/", -1)) {
+            key.add(switch (level) {
+                case "" -> "\0";
+                case "+" -> "*";
+                case "#" -> "**";
+                default -> level.replace("*", "\0*");
+            });
+        }
+        return key.toString();
     }
 
     @Override
@@ -175,13 +224,11 @@ public class VertxMqttClient implements MqttClient {
             Disposable.Composite composite = Disposables.composite();
 
             for (String topic : topics) {
-                String realTopic = parseTopic(topic);
                 String completeTopic = getCompleteTopic(topic);
+                String realTopic = parseTopic(clusterMode ? completeTopic : topic);
 
                 Topic<Tuple3<String, FluxSink<MqttMessage>, Integer>> sinkTopic = subscriber
-                    .append(realTopic
-                                .replace("#", "**")
-                                .replace("+", "*"));
+                    .append(topicKey(clusterMode ? convertMqttTopic(realTopic) : realTopic));
 
                 Tuple3<String, FluxSink<MqttMessage>, Integer> topicQos = Tuples.of(topic, sink, qos);
 

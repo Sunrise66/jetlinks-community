@@ -51,6 +51,20 @@ public class FileProperties implements AuthorizeDefinitionCustomizer {
      */
     private String defaultService = LocalFileServiceProvider.TYPE;
 
+    private String storageType;
+
+    private final Local local = new Local();
+
+    public String getStorageType() {
+        return storageType == null ? defaultService : storageType;
+    }
+
+    @Getter
+    @Setter
+    public static class Local {
+        private boolean rpcCacheToLocal;
+    }
+
     private String storageBasePath = "./data/files";
 
     private DataSize readBufferSize = DataSize.ofKilobytes(64);

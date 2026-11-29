@@ -37,6 +37,10 @@ public interface NetworkResourceManager {
      */
     Flux<NetworkResource> getAliveResources();
 
+    default Flux<NetworkResource> getCurrentAliveResources() {
+        return getAliveResources();
+    }
+
     /**
      * 判断指定的HOST和端口是否可用
      *

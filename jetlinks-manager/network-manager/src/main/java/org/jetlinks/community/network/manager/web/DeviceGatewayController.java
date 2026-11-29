@@ -83,9 +83,7 @@ public class DeviceGatewayController implements ReactiveServiceCrudController<De
     @Operation(summary = "暂停")
     public Mono<Void> pause(@PathVariable
                             @Parameter(description = "网关ID") String id) {
-        return gatewayManager
-            .getGateway(id)
-            .flatMap(DeviceGateway::pause)
+        return gatewayManager.pause(id)
             .then(deviceGatewayService.updateState(id, DeviceGatewayState.paused))
             .then();
     }

@@ -36,6 +36,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfigureBefore;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.Profile;
@@ -54,8 +55,10 @@ public class ProtocolAutoConfiguration {
     @Bean
     public LocalProtocolSupportManager protocolSupportManager(DataReferenceManager referenceManager,
                                                                    ProtocolSupportLoader loader,
-                                                                   ReactiveRepository<ProtocolSupportEntity, String> repository) {
-        return new LocalProtocolSupportManager(referenceManager, loader, repository);
+                                                                   ReactiveRepository<ProtocolSupportEntity, String> repository,
+                                                                   EventBus events, Environment environment) {
+        return new LocalProtocolSupportManager(referenceManager, loader, repository,
+            environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false) ? events : null);
     }
 
     @Bean

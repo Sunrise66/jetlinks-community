@@ -156,7 +156,7 @@ public class DefaultFileManager implements FileManager {
                        fileInfo.withOther(FileConstants.ContextKey.expiration.getKey(), expirationTime);
                    });
                 //填充本次指定文件服务
-                fileInfo.withOther(FileConstants.ContextKey.fileService.getKey(), FileServiceHelper.getFileService(ctx, fileProperties.getDefaultService()));
+                fileInfo.withOther(FileConstants.ContextKey.fileService.getKey(), FileServiceHelper.getFileService(ctx, fileProperties.getStorageType()));
                 return repository
                     .prepare(fileInfo)
                     .map(DefaultFileManager::prepare);
@@ -311,7 +311,7 @@ public class DefaultFileManager implements FileManager {
             .walkRepository(r -> r.deleteExpiredFileInfo(baseTIme, fileProperties.getTempFilePeriod()), e -> {
                 log.warn("delete expired file info error", e);
             })
-            .flatMap(info -> getServiceFromInfo(info).delete(generateFilePath(info).toString()));
+            .flatMap(info -> getServiceFromInfo(info).delete(prepare(info).getPath()));
     }
 
     private Mono<String> getApiBasePath() {
@@ -325,8 +325,12 @@ public class DefaultFileManager implements FileManager {
         Object type = Optional
             .ofNullable(fileInfo.getOthers())
             .map(others -> others.get(FileConstants.ContextKey.fileService.getKey()))
-            .orElse(FileServiceHelper.getHighOrderServiceType());
-        return FileServiceProvider.providers.getNow(String.valueOf(type));
+            .orElse(fileProperties.getStorageType());
+        FileServiceProvider provider = FileServiceProvider.providers.getNow(String.valueOf(type));
+        if (provider == null) {
+            throw new IllegalArgumentException("Unknown file storage provider: " + type);
+        }
+        return provider;
     }
 
 }

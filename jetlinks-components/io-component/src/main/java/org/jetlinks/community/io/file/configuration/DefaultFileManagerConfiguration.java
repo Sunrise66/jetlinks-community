@@ -31,6 +31,7 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.web.reactive.function.client.WebClient;
 
@@ -40,8 +41,10 @@ public class DefaultFileManagerConfiguration {
     @Bean
     public LocalFileServiceProvider clusterFileServiceProvider(RpcManager rpcManager,
                                                                FileProperties properties,
-                                                               ReactiveRedisTemplate<String, String> template) {
-        LocalFileServiceProvider provider = new LocalFileServiceProvider(rpcManager, properties, template);
+                                                               ReactiveRedisTemplate<String, String> template,
+                                                               Environment environment) {
+        LocalFileServiceProvider provider = new LocalFileServiceProvider(rpcManager, properties, template,
+            environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false));
         FileServiceProvider.providers.register(provider.getType(), provider);
         return provider;
     }

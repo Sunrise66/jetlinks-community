@@ -25,6 +25,7 @@ import org.hswebframework.web.id.IDGenerator;
 import org.jetlinks.core.utils.ClassUtils;
 import org.jetlinks.plugin.core.PluginDriver;
 import org.jetlinks.community.io.file.FileInfo;
+import org.jetlinks.community.io.file.FileManager;
 import org.jetlinks.community.io.utils.FileUtils;
 import org.jetlinks.community.plugin.PluginDriverConfig;
 import org.jetlinks.community.plugin.impl.PluginDriverInstallerProvider;
@@ -82,7 +83,14 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
 
     private final MethodDeniedClassVisitor classVisitor;
     private final WebClient webClient;
+    private final FileManager fileManager;
+
     public JarPluginDriverInstallerProvider(WebClient.Builder builder) {
+        this(builder, null);
+    }
+
+    public JarPluginDriverInstallerProvider(WebClient.Builder builder, FileManager fileManager) {
+        this.fileManager = fileManager;
         this.classVisitor = MethodDeniedClassVisitor.global();
         this.webClient = builder.build();
         tempPath.mkdirs();
@@ -94,6 +102,21 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
     }
 
     private Mono<File> loadDriverFilePath(PluginDriverConfig config) {
+        Object fileId = config.getConfiguration().get("fileId");
+        if (fileId != null && StringUtils.hasText(String.valueOf(fileId))) {
+            return Mono.defer(() -> {
+                if (fileManager == null) {
+                    return Mono.error(new IllegalStateException("FileManager is required for a plugin fileId"));
+                }
+                File file = new File(tempPath, config.getId() + "_" + DigestUtils.md5Hex("file:" + fileId) + ".jar");
+                if (file.isFile()) {
+                    return Mono.just(file);
+                }
+                return DataBufferUtils.write(fileManager.read(String.valueOf(fileId)), file.toPath(), CREATE_NEW, WRITE)
+                    .thenReturn(file)
+                    .doOnError(error -> file.delete());
+            }).subscribeOn(Schedulers.boundedElastic()).timeout(loadTimeout);
+        }
         String location = Optional
             .ofNullable(config.getConfiguration().get(LOCATION_KEY))
             .map(String::valueOf)

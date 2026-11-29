@@ -155,6 +155,7 @@ public class ClusterNetworkManager implements NetworkManager, CommandLineRunner 
 
     private Mono<Void> doReload(String type, String id) {
         return handleConfig(NetworkType.of(type), id, this::createOrUpdate)
+            .switchIfEmpty(Mono.defer(() -> doDestroy(type, id).then(Mono.empty())))
             .then();
 
 //        Optional.ofNullable(getNetworkStore(type).getNow(id))
@@ -272,7 +273,10 @@ public class ClusterNetworkManager implements NetworkManager, CommandLineRunner 
                     }));
     }
 
-    public void shutdown() {
+    public synchronized void shutdown() {
+        if (disposable.isDisposed()) {
+            return;
+        }
         log.info("shutdown network manager");
         disposable.dispose();
         for (ReactiveCacheContainer<String, Network> value : store.values()) {

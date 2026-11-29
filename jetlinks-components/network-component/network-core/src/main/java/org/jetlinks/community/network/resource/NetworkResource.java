@@ -40,6 +40,7 @@ public class NetworkResource implements Serializable {
      * 网卡Host信息,如: 192.168.1.10
      */
     private String host;
+    private String clusterNodeId;
 
     /**
      * 说明
@@ -168,6 +169,7 @@ public class NetworkResource implements Serializable {
     public NetworkResource copy() {
         NetworkResource resource = new NetworkResource();
         resource.setDescription(description);
+        resource.setClusterNodeId(clusterNodeId);
         resource.setHost(host);
         resource.setPorts(new ConcurrentHashMap<>());
         if (this.ports != null) {
