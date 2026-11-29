@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-java $JAVA_OPTS -server \
+exec java $JAVA_OPTS -server \
 --add-opens \
 java.base/java.lang=ALL-UNNAMED \
 --add-opens \

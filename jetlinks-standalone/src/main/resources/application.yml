@@ -1,7 +1,10 @@
 server:
     port: 8848
+    shutdown: graceful
 
 spring:
+    lifecycle:
+        timeout-per-shutdown-phase: 30s
     profiles:
         active: default,dev,local
     application:
@@ -114,6 +117,7 @@ hsweb:
             enabled: true #开启响应包装器(将返回值包装为ResponseMessage)
             excludes: # 这下包下的接口不包装
                 - org.springdoc
+                - org.springframework.boot.actuate
     authorize:
         auto-parse: true
     #  user-token:
@@ -237,7 +241,23 @@ system:
                     -   key: apiKey # 配置id
                         name: 高德地图ApiKey # 名称
 management:
+    endpoints:
+        web:
+            exposure:
+                include: health,info
+    endpoint:
+        health:
+            probes:
+                enabled: true
+            show-details: never
+            group:
+                readiness:
+                    include: readinessState,clusterReadiness
     health:
+        livenessstate:
+            enabled: true
+        readinessstate:
+            enabled: true
         elasticsearch:
             enabled: false
     elastic:

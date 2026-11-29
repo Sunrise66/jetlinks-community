@@ -105,10 +105,21 @@ final class ClusterBootstrap implements BeanFactoryPostProcessor, DisposableBean
         for (String key : List.of("external-host", "external-port", "rpc-port", "rpc-external-host",
             "rpc-external-port", "discovery.k8s-dns.service-name", "discovery.k8s-dns.port",
             "discovery.refresh-interval", "event-broker.type", "event-broker.buffer-size", "lock.lease-time", "lock.wait-timeout",
-            "data-dir-lock.enabled")) {
+            "data-dir-lock.enabled", "startup-ddl-lock.enabled", "startup-ddl-lock.wait-timeout",
+            "startup-ddl-lock.lease-time", "session.offline-compensation.enabled", "session.offline-compensation.grace-period",
+            "session.offline-compensation.scan-batch-size")) {
             String value = environment.getProperty(prefix + key);
             if (value != null) {
                 aliases.put(prefix + key, value);
+            }
+        }
+        for (String key : List.of("jetlinks.network.mqtt-client.cluster-client-id-suffix-enabled",
+            "jetlinks.network.mqtt-client.cluster-shared-subscription-enabled",
+            "jetlinks.network.mqtt-client.cluster-shared-group", "file.manager.storage-type",
+            "file.manager.local.rpc-cache-to-local")) {
+            String value = environment.getProperty(key);
+            if (value != null) {
+                aliases.put(key, value);
             }
         }
         String envPrefix = "JETLINKS_CLUSTER_RULE_ENGINE_SCHEDULER_TAGS_";

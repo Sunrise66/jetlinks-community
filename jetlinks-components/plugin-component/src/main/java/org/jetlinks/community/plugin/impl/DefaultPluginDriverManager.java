@@ -23,6 +23,13 @@ import org.hswebframework.web.crud.events.EntityModifyEvent;
 import org.hswebframework.web.crud.events.EntitySavedEvent;
 import org.hswebframework.web.exception.BusinessException;
 import org.jetlinks.core.cache.ReactiveCacheContainer;
+import org.jetlinks.community.configure.cluster.ClusterChanges;
+import org.jetlinks.community.plugin.PluginDriverConfig;
+import org.jetlinks.core.event.EventBus;
+import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jetlinks.plugin.core.PluginDriver;
 import org.jetlinks.community.plugin.PluginDriverInstaller;
 import org.jetlinks.community.plugin.PluginDriverListener;
@@ -49,7 +56,11 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
 
     private final ReactiveCacheContainer<String, PluginDriver> cache = ReactiveCacheContainer.create();
 
+    private static final String TOPIC = "/_sys/plugin-driver";
     private final PluginDriverInstaller installer;
+    private final EventBus clusterEvents;
+    private final Map<String, PluginDriverConfig> installedConfigs = new ConcurrentHashMap<>();
+    private Disposable clusterSubscription;
 
     private final ReactiveRepository<PluginDriverEntity, String> repository;
 
@@ -57,8 +68,14 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
 
     public DefaultPluginDriverManager(ReactiveRepository<PluginDriverEntity, String> repository,
                                       PluginDriverInstaller installer) {
+        this(repository, installer, null);
+    }
+
+    public DefaultPluginDriverManager(ReactiveRepository<PluginDriverEntity, String> repository,
+                                      PluginDriverInstaller installer, EventBus clusterEvents) {
         this.installer = installer;
         this.repository = repository;
+        this.clusterEvents = clusterEvents;
     }
 
 
@@ -80,7 +97,8 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
                 .findById(_id)
                 .flatMap(e -> {
                     installed.set(true);
-                    return installer.install(e.toConfig());
+                    return installer.install(e.toConfig())
+                        .doOnNext(driver -> remember(e));
                 }))
             //加载完成后再执行监听器
             .flatMap(driver -> {
@@ -114,8 +132,31 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
             .then();
     }
 
-    private Mono<PluginDriver> loadDriver(PluginDriverEntity entity){
-        return loadDriver(entity,true);
+    private Mono<Void> applyChange(PluginDriverEntity entity) {
+        return loadDriver(entity, true)
+            .then(ClusterChanges.publish(clusterEvents, TOPIC + "/reload", entity.getId()));
+    }
+
+    private void remember(PluginDriverEntity entity) {
+        if (clusterEvents != null) {
+            installedConfigs.put(entity.getId(), entity.toConfig());
+        }
+    }
+
+    @PostConstruct
+    public void listenCluster() {
+        clusterSubscription = ClusterChanges.listen(clusterEvents, TOPIC, (action, id) -> switch (action) {
+            case "reload" -> repository.findById(id).flatMap(entity -> loadDriver(entity, true)).then();
+            case "remove" -> Mono.defer(() -> uninstall(id, installedConfigs.remove(id)));
+            default -> Mono.empty();
+        });
+    }
+
+    @PreDestroy
+    public void stopCluster() {
+        if (clusterSubscription != null) {
+            clusterSubscription.dispose();
+        }
     }
 
     private Mono<PluginDriver> loadDriver(PluginDriverEntity entity,boolean reload) {
@@ -136,6 +177,7 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
                 return Mono.just(old);
             })
             //加载完成后再触发监听器,否则如果在监听器中获取驱动可能会导致"死锁"
+            .doOnNext(driver -> remember(entity))
             .flatMap(driver -> {
                 if (reload && _old[0] != null) {
                     return this
@@ -156,7 +198,7 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
     public void handleEvent(EntityCreatedEvent<PluginDriverEntity> event) {
           event.async(
              Flux.fromIterable(event.getEntity())
-                 .concatMap(this::loadDriver)
+                 .concatMap(this::applyChange)
           );
     }
 
@@ -164,14 +206,14 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
     public void handleEvent(EntitySavedEvent<PluginDriverEntity> event) {
         event.async(
             Flux.fromIterable(event.getEntity())
-                .concatMap(this::loadDriver)
+                .concatMap(this::applyChange)
         );
     }
     @EventListener
     public void handleEvent(EntityModifyEvent<PluginDriverEntity> event) {
         event.async(
             Flux.fromIterable(event.getAfter())
-                .concatMap(this::loadDriver)
+                .concatMap(this::applyChange)
         );
     }
 
@@ -179,25 +221,25 @@ public class DefaultPluginDriverManager implements PluginDriverManager, CommandL
     public void handleEvent(EntityDeletedEvent<PluginDriverEntity> event) {
         event.async(
             Flux.fromIterable(event.getEntity())
-                .concatMap(this::doHandleDeleted)
+                .concatMap(entity -> doHandleDeleted(entity)
+                    .then(ClusterChanges.publish(clusterEvents, TOPIC + "/remove", entity.getId())))
         );
     }
 
     public Mono<Void> doHandleDeleted(PluginDriverEntity entity) {
-        PluginDriver driver = cache.remove(entity.getId());
-        if (null != driver) {
-            return this
-                .fireListener(listener -> listener.onUninstall(entity.getId(), driver))
-                .then(installer.uninstall(entity.toConfig()))
-                .onErrorResume(err -> {
-                    log.warn("uninstall driver [{}] error", entity.getId(), err);
-                    return Mono.empty();
-                });
-        }
-        return installer
-            .uninstall(entity.toConfig())
-            .onErrorResume(err -> {
-                log.warn("uninstall driver [{}] error", entity.getId(), err);
+        return Mono.defer(() -> {
+            installedConfigs.remove(entity.getId());
+            return uninstall(entity.getId(), entity.toConfig());
+        });
+    }
+
+    private Mono<Void> uninstall(String id, PluginDriverConfig config) {
+        PluginDriver driver = cache.remove(id);
+        Mono<Void> listeners = driver == null ? Mono.empty()
+            : fireListener(listener -> listener.onUninstall(id, driver));
+        return listeners.then(Mono.defer(() -> config == null ? Mono.empty() : installer.uninstall(config)))
+            .onErrorResume(error -> {
+                log.warn("uninstall driver [{}] error", id, error);
                 return Mono.empty();
             });
     }

@@ -52,15 +52,12 @@ public class NetworkResourceProperties {
                                                        .toUpperCase(Locale.ROOT));
                 resource = resource.substring(0, resource.indexOf("/"));
             }
-            String[] hostAndPort = resource.split(":");
-            //只指定端口
-            if (hostAndPort.length == 1) {
-                hostAndPort = Arrays.copyOf(hostAndPort, 2);
-                hostAndPort[1] = hostAndPort[0];
-                hostAndPort[0] = "0.0.0.0";
+            int separator = resource.lastIndexOf(':');
+            String host = separator < 0 ? "0.0.0.0" : resource.substring(0, separator);
+            if (host.startsWith("[") && host.endsWith("]")) {
+                host = host.substring(1, host.length() - 1);
             }
-            String host = hostAndPort[0];
-            String port = hostAndPort[1];
+            String port = resource.substring(separator + 1);
             NetworkResource res = info.computeIfAbsent(host, hst -> new NetworkResource());
             res.setHost(host);
             //未指定时则同时支持UDP和TCP

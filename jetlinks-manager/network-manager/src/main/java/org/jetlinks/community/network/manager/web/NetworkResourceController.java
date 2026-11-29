@@ -44,10 +44,19 @@ public class NetworkResourceController {
             .filter(NetworkResource::hostIsBindAll)
             .groupBy(NetworkResource::getHost)
             .flatMap(group -> {
-                String host = group.key();
                 return group
                     //只获取端口交集
-                    .reduce(NetworkResource.of(host), (a, b) -> a.retainPorts(b.getPorts()));
+                    .map(NetworkResource::copy)
+                    .reduce((first, next) -> {
+                        first.getPorts().entrySet().removeIf(entry -> !next.getPorts().containsKey(entry.getKey()));
+                        first.getPorts().forEach((transport, ports) -> ports.retainAll(next.getPorts(transport)));
+                        return first;
+                    })
+                    .map(resource -> {
+                        resource.setClusterNodeId(null);
+                        resource.setDescription(null);
+                        return resource;
+                    });
             });
     }
 
@@ -61,7 +70,7 @@ public class NetworkResourceController {
     @GetMapping("/alive/_current")
     @Operation(summary = "获取当前集群节点的资源信息")
     public Flux<NetworkResource> getCurrentAliveResources() {
-        return resourceManager.getAliveResources();
+        return resourceManager.getCurrentAliveResources();
     }
 
 }

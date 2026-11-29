@@ -27,6 +27,7 @@ import org.h2.mvstore.type.BasicDataType;
 import org.h2.mvstore.type.StringDataType;
 import org.jetlinks.community.configure.cluster.Cluster;
 import org.jetlinks.core.device.DeviceRegistry;
+import org.jetlinks.core.device.DeviceOperator;
 import org.jetlinks.core.device.DeviceState;
 import org.jetlinks.core.device.session.DeviceSessionEvent;
 import org.jetlinks.core.message.codec.DefaultTransport;
@@ -345,6 +346,11 @@ public class PersistenceDeviceSessionManager extends ClusterDeviceSessionManager
                 return Mono.empty();
             })
             .then();
+    }
+
+    public Mono<Void> emitLostSession(DeviceOperator device, long onlineTime) {
+        return fireEvent(DeviceSessionEvent.of(DeviceSessionEvent.Type.unregister,
+            new LostDeviceSession(device.getDeviceId(), device, DefaultTransport.TCP, onlineTime), false));
     }
 
     Mono<Void> removePersistentSession(PersistentSession session) {

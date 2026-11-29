@@ -37,7 +37,7 @@ public abstract class AbstractNetworkResourceManager implements NetworkResourceM
     }
 
     @Override
-    public final Flux<NetworkResource> getAliveResources() {
+    public Flux<NetworkResource> getAliveResources() {
 
         Mono<Map<String, List<NetworkResource>>> usedMapping = this
             .getLocalUsedResources()

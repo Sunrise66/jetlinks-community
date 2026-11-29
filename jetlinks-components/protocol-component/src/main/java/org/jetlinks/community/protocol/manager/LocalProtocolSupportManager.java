@@ -15,7 +15,11 @@
  */
 package org.jetlinks.community.protocol.manager;
 
-import lombok.AllArgsConstructor;
+import org.jetlinks.community.configure.cluster.ClusterChanges;
+import org.jetlinks.core.event.EventBus;
+import reactor.core.Disposable;
+import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.hswebframework.ezorm.rdb.mapping.ReactiveRepository;
 import org.hswebframework.web.crud.events.*;
@@ -34,12 +38,10 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
-import java.util.function.Consumer;
 
 /**
  * @author bestfeng
  */
-@AllArgsConstructor
 @Slf4j
 public class LocalProtocolSupportManager
     extends StaticProtocolSupports implements CommandLineRunner {
@@ -50,6 +52,9 @@ public class LocalProtocolSupportManager
     private final DataReferenceManager referenceManager;
 
     private final ReactiveRepository<ProtocolSupportEntity, String> repository;
+    private final EventBus clusterEvents;
+    private Disposable clusterSubscription;
+    private static final String TOPIC = "/_sys/protocol";
 
     private final Duration loadProtocolTimeout =
         Duration.ofSeconds(Integer.getInteger("jetlinks.device.protocol.load.timeout", 30));
@@ -58,9 +63,17 @@ public class LocalProtocolSupportManager
     public LocalProtocolSupportManager(DataReferenceManager referenceManager,
                                        ProtocolSupportLoader loader,
                                        ReactiveRepository<ProtocolSupportEntity, String> repository) {
+        this(referenceManager, loader, repository, null);
+    }
+
+    public LocalProtocolSupportManager(DataReferenceManager referenceManager,
+                                       ProtocolSupportLoader loader,
+                                       ReactiveRepository<ProtocolSupportEntity, String> repository,
+                                       EventBus clusterEvents) {
         this.loader = loader;
         this.referenceManager = referenceManager;
         this.repository = repository;
+        this.clusterEvents = clusterEvents;
     }
 
     //删除协议前,判断协议是否已被引用。已被引用的协不能删除
@@ -106,7 +119,8 @@ public class LocalProtocolSupportManager
     public void handleProtocolDelete(EntityDeletedEvent<ProtocolSupportEntity> event) {
         event.async(
             Flux.fromIterable(event.getEntity())
-                .doOnNext(entity -> remove(entity.toDefinition()))
+                .concatMap(entity -> Mono.fromRunnable(() -> remove(entity.toDefinition()))
+                    .then(ClusterChanges.publish(clusterEvents, TOPIC + "/remove", entity.getId())))
         );
     }
 
@@ -115,7 +129,7 @@ public class LocalProtocolSupportManager
     public void checkProtocol(EntitySavedEvent<ProtocolSupportEntity> event) {
         event.async(
             Flux.fromIterable(event.getEntity())
-                .flatMap(entity -> init(entity.toDefinition()))
+                .concatMap(this::applyChange)
         );
     }
 
@@ -124,7 +138,7 @@ public class LocalProtocolSupportManager
     public void checkProtocol(EntityCreatedEvent<ProtocolSupportEntity> event) {
         event.async(
             Flux.fromIterable(event.getEntity())
-                .flatMap(entity -> init(entity.toDefinition()))
+                .concatMap(this::applyChange)
         );
     }
 
@@ -132,18 +146,34 @@ public class LocalProtocolSupportManager
     //修改协议前，判断协议是否能正常运行
     @EventListener
     public void checkProtocol(EntityModifyEvent<ProtocolSupportEntity> event) {
-        event.async(
-            Flux.fromIterable(event.getAfter())
-                .flatMap(entity -> checkProtocol(entity.toDefinition()))
-        );
+        event.async(Flux.fromIterable(event.getAfter()).concatMap(this::applyChange));
+    }
+
+    private Mono<Void> applyChange(ProtocolSupportEntity entity) {
+        ProtocolSupportDefinition definition = entity.toDefinition();
+        return init(definition).then(ClusterChanges.publish(clusterEvents,
+            TOPIC + (definition.getState() == 1 ? "/reload" : "/remove"), entity.getId()));
+    }
+
+    @PostConstruct
+    public void listenCluster() {
+        clusterSubscription = ClusterChanges.listen(clusterEvents, TOPIC, (action, id) -> switch (action) {
+            case "reload" -> repository.findById(id).flatMap(entity -> init(entity.toDefinition()));
+            case "remove" -> Mono.fromRunnable(() -> unRegister(id));
+            default -> Mono.empty();
+        });
+    }
+
+    @PreDestroy
+    public void stopCluster() {
+        if (clusterSubscription != null) {
+            clusterSubscription.dispose();
+        }
     }
 
 
     public void remove(ProtocolSupportDefinition definition) {
-        ProtocolSupport protocol = supports.get(definition.getId());
-        if (protocol != null) {
-            protocol.dispose();
-        }
+        unRegister(definition.getId());
     }
 
     public void loadAllProtocol() {
@@ -202,14 +232,9 @@ public class LocalProtocolSupportManager
                 String operation = definition.getState() != 1 ? "uninstall" : "install";
                 try {
                     if (definition.getState() != 1) {
-                        ProtocolSupport protocol = supports.get(definition.getId());
-                        if (protocol != null) {
-                            log.debug("uninstall protocol:{}", definition);
-                            unRegister(protocol);
-                            return Mono.empty();
-                        }
+                        remove(definition);
+                        return Mono.empty();
                     }
-                    Consumer<ProtocolSupport> consumer = definition.getState() != 1 ? this::unRegister : this::register;
 
                     log.debug("{} protocol:{}", operation, definition);
 
@@ -218,7 +243,7 @@ public class LocalProtocolSupportManager
                         .doOnNext(e -> {
                             e.init(definition.getConfiguration());
                             log.debug("{} protocol[{}] success: {}", operation, definition.getId(), e);
-                            consumer.accept(afterLoaded(definition, e));
+                            register(afterLoaded(definition, e));
                         })
                         .onErrorResume((e) -> {
                             log.error("{} protocol[{}] error", operation, definition.getId(), e);

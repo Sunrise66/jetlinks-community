@@ -25,6 +25,7 @@ import org.hswebframework.web.id.IDGenerator;
 import org.jetlinks.core.utils.ClassUtils;
 import org.jetlinks.plugin.core.PluginDriver;
 import org.jetlinks.community.io.file.FileInfo;
+import org.jetlinks.community.io.file.FileManager;
 import org.jetlinks.community.io.utils.FileUtils;
 import org.jetlinks.community.plugin.PluginDriverConfig;
 import org.jetlinks.community.plugin.impl.PluginDriverInstallerProvider;
@@ -40,11 +41,15 @@ import reactor.core.scheduler.Schedulers;
 import java.io.File;
 import java.io.IOException;
 import java.net.URL;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.*;
 
 /**
@@ -82,7 +87,14 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
 
     private final MethodDeniedClassVisitor classVisitor;
     private final WebClient webClient;
+    private final FileManager fileManager;
+
     public JarPluginDriverInstallerProvider(WebClient.Builder builder) {
+        this(builder, null);
+    }
+
+    public JarPluginDriverInstallerProvider(WebClient.Builder builder, FileManager fileManager) {
+        this.fileManager = fileManager;
         this.classVisitor = MethodDeniedClassVisitor.global();
         this.webClient = builder.build();
         tempPath.mkdirs();
@@ -94,6 +106,30 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
     }
 
     private Mono<File> loadDriverFilePath(PluginDriverConfig config) {
+        Object fileId = config.getConfiguration().get("fileId");
+        if (fileId != null && StringUtils.hasText(String.valueOf(fileId))) {
+            return Mono.defer(() -> {
+                if (fileManager == null) {
+                    return Mono.error(new IllegalStateException("FileManager is required for a plugin fileId"));
+                }
+                File file = new File(tempPath, config.getId() + "_" + DigestUtils.md5Hex("file:" + fileId) + ".jar");
+                if (file.isFile()) {
+                    return Mono.just(file);
+                }
+                return Mono.usingWhen(
+                    Mono.fromCallable(() -> Files.createTempFile(tempPath.toPath(), ".driver-", ".part")),
+                    temporary -> DataBufferUtils.write(fileManager.read(String.valueOf(fileId)), temporary, WRITE, TRUNCATE_EXISTING)
+                        .then(Mono.fromCallable(() -> {
+                            try {
+                                Files.move(temporary, file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING);
+                            } catch (AtomicMoveNotSupportedException unsupported) {
+                                Files.move(temporary, file.toPath(), REPLACE_EXISTING);
+                            }
+                            return file;
+                        }).subscribeOn(Schedulers.boundedElastic())),
+                    this::deletePartialDownload);
+            }).subscribeOn(Schedulers.boundedElastic()).timeout(loadTimeout);
+        }
         String location = Optional
             .ofNullable(config.getConfiguration().get(LOCATION_KEY))
             .map(String::valueOf)
@@ -129,6 +165,14 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
                 .thenReturn(file);
         }
         return Mono.empty();
+    }
+
+    private Mono<Void> deletePartialDownload(Path temporary) {
+        return Mono.fromCallable(() -> Files.deleteIfExists(temporary))
+            .subscribeOn(Schedulers.boundedElastic())
+            .doOnError(error -> log.warn("Could not remove partial plugin download [{}]", temporary, error))
+            .onErrorComplete()
+            .then();
     }
 
     private Mono<PluginDriver> loadFromFile(PluginDriverConfig config,

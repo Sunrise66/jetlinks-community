@@ -47,11 +47,21 @@ public final class RedisClusterReactiveLockManager implements ReactiveLockManage
 
     public RedisClusterReactiveLockManager(ReactiveStringRedisTemplate redis, String clusterName,
                                            Duration lease, Duration defaultWait) {
+        this("jetlinks:lock:{" + clusterName + "}:", redis, lease, defaultWait);
+    }
+
+    public static RedisClusterReactiveLockManager clusterOperations(ReactiveStringRedisTemplate redis, String clusterName,
+                                                                      Duration lease, Duration defaultWait) {
+        return new RedisClusterReactiveLockManager("jetlinks:cluster:{" + clusterName + "}:", redis, lease, defaultWait);
+    }
+
+    private RedisClusterReactiveLockManager(String keyPrefix, ReactiveStringRedisTemplate redis,
+                                            Duration lease, Duration defaultWait) {
         if (lease.toMillis() < 3 || defaultWait.isNegative() || defaultWait.isZero()) {
             throw new IllegalArgumentException("Cluster lock lease must be at least 3ms and wait-timeout must be positive");
         }
         this.redis = redis;
-        this.keyPrefix = "jetlinks:lock:{" + clusterName + "}:";
+        this.keyPrefix = keyPrefix;
         this.lease = lease;
         this.defaultWait = defaultWait;
     }

@@ -20,6 +20,8 @@ import io.vertx.mqtt.MqttClient;
 import io.vertx.mqtt.MqttClientOptions;
 import lombok.Getter;
 import lombok.Setter;
+import org.apache.commons.codec.digest.DigestUtils;
+import org.jetlinks.community.configure.cluster.Cluster;
 import lombok.extern.slf4j.Slf4j;
 import org.hswebframework.web.bean.FastBeanCopier;
 import org.hswebframework.web.i18n.LocaleUtils;
@@ -59,6 +61,13 @@ public class MqttClientProvider implements NetworkProvider<MqttClientProperties>
     @Getter
     @Setter
     private MqttClientOptions template = new MqttClientOptions();
+
+    @Setter
+    private boolean clusterClientIdSuffixEnabled = true;
+    @Setter
+    private boolean clusterSharedSubscriptionEnabled = true;
+    @Setter
+    private String clusterSharedGroup;
 
 
     public MqttClientProvider(CertificateManager certificateManager,
@@ -100,6 +109,8 @@ public class MqttClientProvider implements NetworkProvider<MqttClientProperties>
         return convert(properties)
             .map(options -> {
                 mqttClient.setTopicPrefix(properties.getTopicPrefix());
+                mqttClient.setClusterMode(clusterEnabled());
+                mqttClient.setSharedGroup(sharedGroup());
                 mqttClient.setLoading(true);
                 MqttClient client = MqttClient.create(vertx, options);
                 mqttClient.setClient(client);
@@ -147,7 +158,7 @@ public class MqttClientProvider implements NetworkProvider<MqttClientProperties>
     }
 
 
-    private Mono<MqttClientOptions> convert(MqttClientProperties config) {
+    Mono<MqttClientOptions> convert(MqttClientProperties config) {
         MqttClientOptions options = new MqttClientOptions(template);
 
         String clientId = String.valueOf(config.getClientId());
@@ -156,7 +167,7 @@ public class MqttClientProvider implements NetworkProvider<MqttClientProperties>
 
         String password = config.getPassword();
 
-        options.setClientId(clientId);
+        options.setClientId(clusterClientId(clientId));
         options.setPassword(password);
         options.setUsername(username);
         options.setMaxMessageSize(config.getMaxMessageSize());
@@ -171,6 +182,50 @@ public class MqttClientProvider implements NetworkProvider<MqttClientProperties>
                 .thenReturn(options);
         }
         return Mono.just(options);
+    }
+
+    private boolean clusterEnabled() {
+        return environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false);
+    }
+
+    String sharedGroup() {
+        if (!clusterEnabled() || !clusterSharedSubscriptionEnabled) {
+            return null;
+        }
+        String group = clusterSharedGroup == null ? "jetlinks-" + Cluster.name() : clusterSharedGroup;
+        if (group.isBlank() || group.indexOf('/') >= 0 || group.indexOf('+') >= 0 || group.indexOf('#') >= 0) {
+            throw new IllegalArgumentException("Invalid jetlinks.network.mqtt-client.cluster-shared-group");
+        }
+        return group;
+    }
+
+    String clusterClientId(String clientId) {
+        if (!clusterEnabled()) {
+            return clientId;
+        }
+        String node = Cluster.safeId();
+        String suffix = "-" + node;
+        String candidate = clientId.replace("${cluster.id}", node);
+        if (!clientId.contains("${cluster.id}") && clusterClientIdSuffixEnabled && !candidate.endsWith(suffix)) {
+            candidate += suffix;
+        }
+        if (candidate.length() <= 128 || (!clusterClientIdSuffixEnabled && candidate.equals(clientId))) {
+            return candidate;
+        }
+        String hash = DigestUtils.sha256Hex(candidate).substring(0, 8);
+        int maxSuffixLength = 128 - hash.length() - 3;
+        if (suffix.length() > maxSuffixLength) {
+            int prefixEnd = maxSuffixLength - 9;
+            if (Character.isHighSurrogate(suffix.charAt(prefixEnd - 1))) {
+                prefixEnd--;
+            }
+            suffix = suffix.substring(0, prefixEnd) + "-" + DigestUtils.sha256Hex(node).substring(0, 8);
+        }
+        int end = 128 - hash.length() - suffix.length() - 1;
+        if (Character.isHighSurrogate(candidate.charAt(end - 1))) {
+            end--;
+        }
+        return candidate.substring(0, end) + "-" + hash + suffix;
     }
 
     @Override

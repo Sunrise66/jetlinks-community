@@ -134,14 +134,20 @@ public class NetworkConfigEntity extends GenericEntity<String> implements Record
     private List<Configuration> cluster;
 
     public Optional<Map<String, Object>> getConfig(String serverId) {
-        if ((Boolean.FALSE.equals(shareCluster))
-            && CollectionUtils.isNotEmpty(cluster)) {
-            return cluster.stream()
-                          .filter(conf -> serverId.equals(conf.serverId))
-                          .findAny()
-                          .map(Configuration::getConfiguration);
+        if (!Boolean.FALSE.equals(shareCluster)) {
+            return Optional.ofNullable(configuration);
         }
-        return Optional.ofNullable(configuration);
+        if (CollectionUtils.isEmpty(cluster)) {
+            return Optional.empty();
+        }
+        var configurations = cluster.stream().filter(Objects::nonNull).toList();
+        return configurations.stream()
+            .filter(conf -> serverId != null && serverId.equals(conf.serverId))
+            .findFirst()
+            .or(() -> configurations.stream()
+                .filter(conf -> org.jetlinks.community.configure.cluster.Cluster.hasTag(conf.getTags()))
+                .findFirst())
+            .map(Configuration::getConfiguration);
     }
 
     public NetworkType lookupNetworkType() {

@@ -41,6 +41,8 @@ import org.jetlinks.plugin.internal.device.PluginDeviceManager;
 import org.jetlinks.plugin.internal.PluginDataIdMapper;
 import org.jetlinks.supports.server.DecodedClientMessageHandler;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.Environment;
+import org.jetlinks.community.io.file.FileManager;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -66,8 +68,8 @@ public class PluginAutoConfiguration {
     }
 
     @Bean
-    public JarPluginDriverInstallerProvider jarPluginDriverLoaderProvider(WebClient.Builder builder) {
-        return new JarPluginDriverInstallerProvider(builder);
+    public JarPluginDriverInstallerProvider jarPluginDriverLoaderProvider(WebClient.Builder builder, ObjectProvider<FileManager> files) {
+        return new JarPluginDriverInstallerProvider(builder, files.getIfAvailable());
     }
 
     @Bean
@@ -85,8 +87,9 @@ public class PluginAutoConfiguration {
 
     @Bean
     public DefaultPluginDriverManager pluginDriverManager(ReactiveRepository<PluginDriverEntity, String> repository,
-                                                          PluginDriverInstaller loader) {
-        return new DefaultPluginDriverManager(repository, loader);
+                                                          PluginDriverInstaller loader, EventBus events, Environment environment) {
+        return new DefaultPluginDriverManager(repository, loader,
+            environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false) ? events : null);
     }
 
 

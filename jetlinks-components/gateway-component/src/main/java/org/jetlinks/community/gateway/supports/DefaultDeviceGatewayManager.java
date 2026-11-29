@@ -34,13 +34,22 @@ import java.util.stream.Collectors;
 @Slf4j
 public class DefaultDeviceGatewayManager implements DeviceGatewayManager {
 
-    private final DeviceGatewayPropertiesManager propertiesManager;
+    protected final DeviceGatewayPropertiesManager propertiesManager;
 
     private final Map<String, DeviceGatewayProvider> providers = new ConcurrentHashMap<>();
 
     private final ReactiveCacheContainer<String, DeviceGateway> store = ReactiveCacheContainer.create();
 
     private final Map<String, ChannelProvider> channels = new ConcurrentHashMap<>();
+
+    public Mono<Void> stopAll() {
+        return reactor.core.publisher.Flux.fromIterable(store.valuesNow())
+            .flatMap(gateway -> Mono.defer(gateway::shutdown)
+                .onErrorResume(error -> {
+                    log.warn("Could not stop device gateway [{}]", gateway.getId(), error);
+                    return Mono.empty();
+                }), 8).then();
+    }
 
     public void addChannelProvider(ChannelProvider provider) {
         channels.put(provider.getChannel(), provider);
@@ -67,8 +76,13 @@ public class DefaultDeviceGatewayManager implements DeviceGatewayManager {
         return propertiesManager
             .getProperties(id)
             .switchIfEmpty(Mono.error(() -> new UnsupportedOperationException("网关配置[" + id + "]不存在")))
+            .filter(this::isAllowed)
             .flatMap(properties -> getProviderNow(properties.getProvider()).createDeviceGateway(properties));
 
+    }
+
+    protected boolean isAllowed(DeviceGatewayProperties properties) {
+        return true;
     }
 
     public Mono<Void> doShutdown(String gatewayId) {
@@ -113,10 +127,13 @@ public class DefaultDeviceGatewayManager implements DeviceGatewayManager {
             .doReload(gatewayId);
     }
 
-    private Mono<Void> doReload(String gatewayId) {
+    protected Mono<Void> doReload(String gatewayId) {
         return propertiesManager
             .getProperties(gatewayId)
             .flatMap(prop -> {
+                if (!isAllowed(prop)) {
+                    return doShutdown(gatewayId);
+                }
 
                 DeviceGatewayProvider provider = this.getProviderNow(prop.getProvider());
                 return store

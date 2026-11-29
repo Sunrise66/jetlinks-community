@@ -16,11 +16,11 @@
 package org.jetlinks.community.io.file.service;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import io.netty.util.ReferenceCountUtil;
 import io.scalecube.services.annotations.ServiceMethod;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -29,13 +29,14 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.hswebframework.web.exception.BusinessException;
-import org.jetlinks.community.codec.Serializers;
+import org.jetlinks.community.configure.cluster.Cluster;
 import org.jetlinks.community.io.file.*;
 import org.jetlinks.community.io.file.info.ShardingUploadResult;
 import org.jetlinks.community.io.file.info.UploadResponse;
 import org.jetlinks.community.io.utils.FileUtils;
 import org.jetlinks.community.utils.ConverterUtils;
 import org.jetlinks.core.rpc.RpcManager;
+import org.jetlinks.core.rpc.RpcService;
 import org.jetlinks.core.trace.MonoTracer;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.buffer.*;
@@ -46,19 +47,24 @@ import org.springframework.lang.Nullable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
-import reactor.util.context.Context;
 
 import java.io.*;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.Channel;
+import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -71,6 +77,12 @@ public class LocalFileServiceProvider implements FileServiceProvider {
     public static final String TYPE = "local";
 
     private final FileProperties properties;
+    private final RpcManager rpc;
+    private final boolean clustered;
+    private final Path storageRoot;
+    private final ConcurrentHashMap<Path, Object> pendingCaches = new ConcurrentHashMap<>();
+    private static final Duration RPC_TIMEOUT = Duration.ofSeconds(3);
+    private static final Duration OWNER_TTL = Duration.ofHours(1);
 
     private final NettyDataBufferFactory bufferFactory = new NettyDataBufferFactory(ByteBufAllocator.DEFAULT);
 
@@ -79,8 +91,16 @@ public class LocalFileServiceProvider implements FileServiceProvider {
     public LocalFileServiceProvider(RpcManager rpcManager,
                                     FileProperties properties,
                                     ReactiveRedisTemplate<String, String> redis) {
-        new File(properties.getStorageBasePath()).mkdirs();
+        this(rpcManager, properties, redis, false);
+    }
+
+    public LocalFileServiceProvider(RpcManager rpcManager, FileProperties properties,
+                                    ReactiveRedisTemplate<String, String> redis, boolean clustered) {
+        this.rpc = rpcManager;
+        this.clustered = clustered;
         this.properties = properties;
+        this.storageRoot = Paths.get(properties.getStorageBasePath()).toAbsolutePath().normalize();
+        storageRoot.toFile().mkdirs();
         this.redis = redis;
         rpcManager.registerService(new ServiceImpl());
     }
@@ -102,9 +122,30 @@ public class LocalFileServiceProvider implements FileServiceProvider {
                                                Flux<DataBuffer> stream,
                                                FileOption... options) {
         Objects.requireNonNull(sessionId, "sessionId can not be null");
-        ShardingUploader uploader = new ShardingUploader(sessionId, fileId, path, length, offset, options);
-
-        return uploader.doSaveFile(stream);
+        if (!clustered) {
+            return new ShardingUploader(sessionId, fileId, path, length, offset, options).doSaveFile(stream);
+        }
+        String key = "jetlinks:cluster:{" + Cluster.name() + "}:file-upload-owner:" + sessionId;
+        String node = rpc.currentServerId();
+        return Mono.defer(() -> redis.opsForValue().setIfAbsent(key, node, OWNER_TTL)
+            .flatMap(acquired -> acquired ? Mono.just(node) : redis.opsForValue().get(key)))
+            .repeatWhenEmpty(2, retry -> retry)
+            .switchIfEmpty(Mono.error(() -> new IllegalStateException("Could not resolve upload owner")))
+            .flatMap(owner -> {
+                ShardingUploader uploader = new ShardingUploader(sessionId, fileId, path, length, offset, options);
+                if (node.equals(owner)) {
+                    return uploader.doSaveFile(stream);
+                }
+                return rpc.getService(owner, Service.class)
+                    .switchIfEmpty(Mono.error(() -> new IllegalStateException("Upload owner unavailable: " + owner)))
+                    .flatMap(service -> service.write(Flux.concat(
+                            Mono.fromCallable(uploader::encode),
+                            stream.map(ConverterUtils::convertBuffer))
+                        .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease)
+                        .doOnDiscard(PooledDataBuffer.class, DataBufferUtils::release))
+                        .single()
+                        .timeout(properties.getShardingTimeout()));
+            });
     }
 
     static void closeChannel(@Nullable Channel channel) {
@@ -118,8 +159,7 @@ public class LocalFileServiceProvider implements FileServiceProvider {
 
     @Override
     public Mono<UploadResponse> saveFile(String storagePath, Flux<DataBuffer> stream, FileOption... options) {
-        String storageBasePath = properties.getStorageBasePath();
-        Path path = Paths.get(storageBasePath, storagePath);
+        Path path = resolvePath(storagePath);
         path.toFile().getParentFile().mkdirs();
         MessageDigest md5 = DigestUtils.getMd5Digest();
         MessageDigest sha256 = DigestUtils.getSha256Digest();
@@ -145,32 +185,126 @@ public class LocalFileServiceProvider implements FileServiceProvider {
 
     @Override
     public Flux<DataBuffer> read(FileInfo fileInfo, Function<FileManager.ReaderContext, Mono<Void>> beforeRead) {
-        if (fileInfo.getLength() == 0) {
-            //未获取到文件长度，尝试获取
-            long length = Paths.get(properties.getStorageBasePath(), fileInfo.getPath()).toFile().length();
-            fileInfo.setLength(length);
+        return Mono.defer(() -> locate(fileInfo.getPath()))
+            .flatMapMany(location -> {
+                if (fileInfo.getLength() == 0) {
+                    fileInfo.setLength(location.length());
+                }
+                DefaultReaderContext context = new DefaultReaderContext(fileInfo, 0, fileInfo.getLength());
+                return beforeRead.apply(context).thenMany(Flux.defer(() -> {
+                    if (context.getLength() == 0) {
+                        return Flux.empty();
+                    }
+                    if (location.remote() == null) {
+                        return readFile(fileInfo, context.getPosition(), context.getLength());
+                    }
+                    String path = fileInfo.getPath();
+                    if (properties.getLocal().isRpcCacheToLocal() && context.getPosition() == 0
+                        && context.getLength() == location.length()) {
+                        return cacheRemote(path, location.remote(), location.length());
+                    }
+                    return readRemote(path, location.remote(), context.getPosition(), context.getLength());
+                }));
+            });
+    }
+
+    private Mono<ReadLocation> locate(String path) {
+        Mono<ReadLocation> local = fileLength(path).filter(length -> length >= 0)
+            .map(length -> new ReadLocation(null, length));
+        if (clustered) {
+            local = local.switchIfEmpty(peers().flatMap(peer -> peer.service().fileLength(path)
+                .timeout(RPC_TIMEOUT)
+                .filter(length -> length >= 0)
+                .map(length -> new ReadLocation(peer.service(), length))
+                .onErrorResume(error -> {
+                    log.warn("Could not locate file on [{}]", peer.serverNodeId(), error);
+                    return Mono.empty();
+                }), 8).next());
         }
-        DefaultReaderContext context = new DefaultReaderContext(fileInfo, 0, fileInfo.getLength());
-        return beforeRead
-            .apply(context)
-            .thenMany(Flux.defer(() -> readFile(fileInfo, context.getPosition(), context.getLength())));
+        return local.switchIfEmpty(Mono.error(() -> new BusinessException.NoStackTrace("error.file_does_not_exist")
+            .withSource("readFile", path)));
+    }
+
+    private Flux<DataBuffer> readRemote(String path, Service remote, long position, long length) {
+        return remote.read(new ReadRequest(path, position, length)).<DataBuffer>map(bufferFactory::wrap)
+            .doOnDiscard(PooledDataBuffer.class, DataBufferUtils::release);
+    }
+
+    private Flux<DataBuffer> cacheRemote(String path, Service remote, long length) {
+        return Flux.defer(() -> {
+            Path target = resolvePath(path);
+            Object token = new Object();
+            if (pendingCaches.putIfAbsent(target, token) != null) {
+                return readRemote(path, remote, 0, length);
+            }
+            Mono<Path> temp = Mono.fromCallable(() -> {
+                Files.createDirectories(target.getParent());
+                return Files.createTempFile(target.getParent(), ".remote-", ".part");
+            }).subscribeOn(Schedulers.boundedElastic());
+            return Flux.usingWhen(temp, temporary -> DataBufferUtils
+                    .write(readRemote(path, remote, 0, length), temporary, StandardOpenOption.WRITE)
+                    .then(Mono.fromCallable(() -> {
+                        if (Files.size(temporary) != length) {
+                            throw new IOException("Incomplete RPC file");
+                        }
+                        synchronized (pendingCaches) {
+                            if (pendingCaches.get(target) != token) {
+                                throw new IOException("Remote file was removed during caching");
+                            }
+                            return Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    }).subscribeOn(Schedulers.boundedElastic()))
+                    .thenMany(readFile(path, 0, length)),
+                this::deleteTemporary, (temporary, error) -> deleteTemporary(temporary), this::deleteTemporary)
+                .doFinally(signal -> pendingCaches.remove(target, token));
+        });
+    }
+
+    private Mono<Void> deleteTemporary(Path temporary) {
+        return Mono.fromCallable(() -> Files.deleteIfExists(temporary)).subscribeOn(Schedulers.boundedElastic())
+            .doOnError(error -> log.warn("Could not clean up temporary RPC file [{}]", temporary, error))
+            .onErrorReturn(false).then();
+    }
+
+    private Flux<RpcService<Service>> peers() {
+        return rpc.getServices(Service.class).filter(peer -> !rpc.currentServerId().equals(peer.serverNodeId()));
+    }
+
+    private Path resolvePath(String path) {
+        Path candidate = Path.of(path);
+        Path resolved = storageRoot.resolve(candidate).normalize();
+        if (candidate.isAbsolute() || !resolved.startsWith(storageRoot) || resolved.equals(storageRoot)) {
+            throw new IllegalArgumentException("Invalid file storage path");
+        }
+        return resolved;
+    }
+
+    private record ReadLocation(Service remote, long length) {
     }
 
     @Override
     public Mono<Void> delete(String storagePath) {
-        return deleteLocal(storagePath).then();
+        Mono<Void> local = deleteLocal(storagePath).then();
+        if (!clustered) {
+            return local;
+        }
+        return local.thenMany(peers().flatMap(peer -> peer.service().delete(storagePath)
+            .timeout(RPC_TIMEOUT)
+            .onErrorResume(error -> {
+                log.warn("Could not delete remote file on [{}]", peer.serverNodeId(), error);
+                return Mono.empty();
+            }), 8)).then();
     }
 
     private Mono<Boolean> deleteLocal(String storagePath) {
         return Mono
             .fromCallable(() -> {
-                File file = Paths.get(properties.getStorageBasePath(), storagePath).toFile();
-                if (file.exists()) {
-                    log.debug("delete file: {}", file.getAbsolutePath());
-                    return file.delete();
+                Path file = resolvePath(storagePath);
+                synchronized (pendingCaches) {
+                    pendingCaches.remove(file);
+                    return Files.deleteIfExists(file);
                 }
-                return false;
-            });
+            }).subscribeOn(Schedulers.boundedElastic());
     }
 
     private Flux<DataBuffer> readFile(FileInfo file, long position, long length) {
@@ -182,7 +316,7 @@ public class LocalFileServiceProvider implements FileServiceProvider {
 
     protected Flux<DataBuffer> readFile(String filePath, long position, long length) {
         return DataBufferUtils
-            .read(new FileSystemResource(Paths.get(properties.getStorageBasePath(), filePath)),
+            .read(new FileSystemResource(resolvePath(filePath)),
                   position,
                   bufferFactory,
                   (int) properties.getReadBufferSize().toBytes())
@@ -225,6 +359,14 @@ public class LocalFileServiceProvider implements FileServiceProvider {
         private long length;
     }
 
+    private static final RedisScript<String> PREPARE_CLUSTER_SHARD = RedisScript.of("""
+        redis.call('HSETNX', KEYS[1], 'id', ARGV[1])
+        if redis.call('PTTL', KEYS[1]) < 0 then
+            redis.call('PEXPIRE', KEYS[1], ARGV[2])
+        end
+        return redis.call('HGET', KEYS[1], 'id')
+        """, String.class);
+
     static final RedisScript<Object> script = RedisScript.of(
         "local redisKey = KEYS[1] \n" +
             "local offsetKey = ARGV[1] \n" +
@@ -243,7 +385,7 @@ public class LocalFileServiceProvider implements FileServiceProvider {
             "    return 'false' \n" +
             "end \n", Object.class);
 
-    class ShardingUploader implements Externalizable {
+    class ShardingUploader {
         String chunkId;
         String fileId;
         long length;
@@ -290,35 +432,25 @@ public class LocalFileServiceProvider implements FileServiceProvider {
                 }));
         }
 
-        @SuppressWarnings("all")
         private Mono<Long> doWrite(Flux<DataBuffer> stream) {
             return Mono
-                .<Long>create(sink -> {
-                    try {
-                        AsynchronousFileChannel channel = AsynchronousFileChannel
-                            .open(file, Sets.newHashSet(StandardOpenOption.WRITE, CREATE), null);
-                        sink.onDispose(() -> closeChannel(channel));
-                        AtomicLong ref = new AtomicLong();
-                        MessageDigest md5 = DigestUtils.getMd5Digest();
-                        MessageDigest sha256 = DigestUtils.getSha256Digest();
-                        DataBufferUtils
-                            .write(stream.map(buffer -> FileUtils.updateDigest(md5, FileUtils.updateDigest(sha256, buffer))), channel, offset)
-                            .subscribe(buffer -> {
-                                           ref.addAndGet(buffer.writePosition());
-                                           DataBufferUtils.release(buffer);
-                                       },
-                                       sink::error,
-                                       () -> {
-                                           response.setMd5(ByteBufUtil.hexDump(md5.digest()));
-                                           response.setSha256(ByteBufUtil.hexDump(sha256.digest()));
-                                           response.setLength(ref.get());
-                                           sink.success(ref.get());
-                                       },
-                                       Context.of(sink.contextView()));
-                    } catch (IOException ex) {
-                        sink.error(ex);
-                    }
-                })
+                .using(() -> AsynchronousFileChannel.open(file, StandardOpenOption.WRITE, CREATE), channel -> {
+                    AtomicLong written = new AtomicLong();
+                    MessageDigest md5 = DigestUtils.getMd5Digest();
+                    MessageDigest sha256 = DigestUtils.getSha256Digest();
+                    return DataBufferUtils
+                        .write(stream.map(buffer -> FileUtils.updateDigest(md5, FileUtils.updateDigest(sha256, buffer))), channel, offset)
+                        .doOnNext(buffer -> {
+                            written.addAndGet(buffer.writePosition());
+                            DataBufferUtils.release(buffer);
+                        })
+                        .then(Mono.fromSupplier(() -> {
+                            response.setMd5(ByteBufUtil.hexDump(md5.digest()));
+                            response.setSha256(ByteBufUtil.hexDump(sha256.digest()));
+                            response.setLength(written.get());
+                            return written.get();
+                        }));
+                }, LocalFileServiceProvider::closeChannel)
                 .subscribeOn(Schedulers.boundedElastic())
                 .as(MonoTracer.create(
                     "/file-sharding/uploading/" + chunkId,
@@ -337,7 +469,7 @@ public class LocalFileServiceProvider implements FileServiceProvider {
                     .putIfAbsent(redisKey, "path", response.getPath())
                     .flatMap(ignore -> hash.get(redisKey, "path"))
                     .doOnNext(path -> {
-                        Path file = Paths.get(properties.getStorageBasePath(), path);
+                        Path file = resolvePath(path);
                         file.toFile().getParentFile().mkdirs();
                         this.storagePath = path;
                         this.file = file;
@@ -347,18 +479,17 @@ public class LocalFileServiceProvider implements FileServiceProvider {
         }
 
         private Mono<Void> prepare() {
-            redisKey = redisKey(chunkId);
+            redisKey = clustered ? "jetlinks:cluster:{" + Cluster.name() + "}:file-uploading:" + chunkId : redisKey(chunkId);
             response = new UploadResponse();
             response.setLength(length);
             response.setOptions(options);
             response.setPath(path);
             hash = redis.opsForHash();
 
-            return hash
-                .putIfAbsent(redisKey, "id", fileId)
-                .flatMap(ignore -> hash.get(redisKey, "id"))
-                .doOnNext(id -> realFileId = id)
-                .then(newFile());
+            Mono<String> storedId = clustered
+                ? redis.execute(PREPARE_CLUSTER_SHARD, List.of(redisKey), List.of(fileId, Long.toString(OWNER_TTL.toMillis()))).next()
+                : hash.putIfAbsent(redisKey, "id", fileId).flatMap(ignore -> hash.get(redisKey, "id"));
+            return storedId.doOnNext(id -> realFileId = id).then(newFile());
         }
 
 
@@ -392,8 +523,18 @@ public class LocalFileServiceProvider implements FileServiceProvider {
                 });
         }
 
-        @Override
-        public void writeExternal(ObjectOutput out) throws IOException {
+        ByteBuf encode() throws IOException {
+            ByteBuf buffer = ByteBufAllocator.DEFAULT.buffer();
+            try (var out = new io.netty.buffer.ByteBufOutputStream(buffer)) {
+                writeRequest(out);
+                return buffer;
+            } catch (IOException | RuntimeException error) {
+                buffer.release();
+                throw error;
+            }
+        }
+
+        private void writeRequest(java.io.DataOutput out) throws IOException {
             out.writeUTF(chunkId);
             out.writeUTF(fileId);
             out.writeUTF(path);
@@ -409,8 +550,7 @@ public class LocalFileServiceProvider implements FileServiceProvider {
             }
         }
 
-        @Override
-        public void readExternal(ObjectInput in) throws IOException, ClassNotFoundException {
+        void readRequest(java.io.DataInput in) throws IOException {
             chunkId = in.readUTF();
             fileId = in.readUTF();
             path = in.readUTF();
@@ -421,7 +561,11 @@ public class LocalFileServiceProvider implements FileServiceProvider {
             if (len > 0) {
                 options = new FileOption[len];
                 for (int i = 0; i < len; i++) {
-                    options[i] = FileOption.all[in.readByte()];
+                    int option = in.readUnsignedByte();
+                    if (option >= FileOption.all.length) {
+                        throw new IOException("Invalid file option");
+                    }
+                    options[i] = FileOption.all[option];
                 }
             }
         }
@@ -432,6 +576,9 @@ public class LocalFileServiceProvider implements FileServiceProvider {
 
         @ServiceMethod
         Mono<Boolean> existFile(String storagePath);
+
+        @ServiceMethod
+        Mono<Long> fileLength(String storagePath);
 
         @ServiceMethod
         Flux<ByteBuf> read(ReadRequest request);
@@ -452,18 +599,40 @@ public class LocalFileServiceProvider implements FileServiceProvider {
         }
 
         @Override
-        public Flux<ShardingUploadResult> write(Flux<ByteBuf> stream) {
+        public Mono<Long> fileLength(String storagePath) {
+            return LocalFileServiceProvider.this.fileLength(storagePath);
+        }
 
-            return stream
-                .switchOnFirst((signal, byteBufFlux) -> {
-                    if (signal.hasValue()) {
-                        ByteBuf buf = signal.get();
-                        ShardingUploader request = Serializers.deserializeExternal(buf, ShardingUploader::new);
-                        return request.doSaveFile(byteBufFlux.skip(1).map(bufferFactory::wrap));
-                    } else {
-                        return Mono.empty();
-                    }
-                });
+        @Override
+        public Flux<ShardingUploadResult> write(Flux<ByteBuf> stream) {
+            return Flux.defer(() -> {
+                var header = new AtomicReference<ShardingUploader>();
+                return stream
+                    .<ByteBuf>handle((buffer, sink) -> {
+                        if (header.get() != null) {
+                            sink.next(buffer);
+                            return;
+                        }
+                        var request = new ShardingUploader();
+                        try (var input = new io.netty.buffer.ByteBufInputStream(buffer, true)) {
+                            request.readRequest(input);
+                        } catch (IOException error) {
+                            sink.error(error);
+                            return;
+                        }
+                        header.set(request);
+                        // Release the real header before preparation can fail or be cancelled.
+                        sink.next(Unpooled.EMPTY_BUFFER);
+                    })
+                    .<ShardingUploadResult>switchOnFirst((signal, byteBufFlux) -> {
+                        if (signal.hasValue()) {
+                            return header.get().doSaveFile(byteBufFlux.skip(1).map(bufferFactory::wrap));
+                        }
+                        return signal.isOnError() ? Flux.error(signal.getThrowable()) : Flux.empty();
+                    })
+                    .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease)
+                    .doOnDiscard(PooledDataBuffer.class, DataBufferUtils::release);
+            });
         }
 
         @Override
@@ -481,10 +650,14 @@ public class LocalFileServiceProvider implements FileServiceProvider {
     }
 
     public Mono<Boolean> existFile(String storagePath) {
+        return fileLength(storagePath).map(length -> length >= 0);
+    }
+
+    private Mono<Long> fileLength(String storagePath) {
         return Mono.fromCallable(() -> {
-            File file = Paths.get(properties.getStorageBasePath(), storagePath).toFile();
-            return file.exists();
-        });
+            Path file = resolvePath(storagePath);
+            return Files.isRegularFile(file) ? Files.size(file) : -1L;
+        }).subscribeOn(Schedulers.boundedElastic());
     }
 
 }

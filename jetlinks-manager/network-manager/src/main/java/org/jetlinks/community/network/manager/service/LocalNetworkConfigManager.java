@@ -17,6 +17,7 @@ package org.jetlinks.community.network.manager.service;
 
 import org.hswebframework.ezorm.rdb.mapping.ReactiveRepository;
 import org.jetlinks.community.network.NetworkConfigManager;
+import org.jetlinks.community.configure.cluster.Cluster;
 import org.jetlinks.community.network.NetworkProperties;
 import org.jetlinks.community.network.NetworkType;
 import org.jetlinks.community.network.manager.entity.NetworkConfigEntity;
@@ -40,13 +41,25 @@ public class LocalNetworkConfigManager implements NetworkConfigManager {
         return reactiveRepository
             .createQuery()
             .fetch()
-            .flatMap(conf -> Mono.justOrEmpty(conf.toNetworkProperties()));
+            .flatMap(conf -> Mono.justOrEmpty(conf.toNetworkProperties(Cluster.id())));
+    }
+
+    @Override
+    public Flux<NetworkProperties> getConfig(NetworkType networkType, String id, boolean selfServer) {
+        return selfServer ? getConfig(networkType, id).flux()
+            : reactiveRepository.findById(id).flatMapIterable(NetworkConfigEntity::toNetworkPropertiesList);
+    }
+
+    @Override
+    public Flux<NetworkProperties> getAllConfigs(boolean selfServer) {
+        return selfServer ? getAllConfigs()
+            : reactiveRepository.createQuery().fetch().flatMapIterable(NetworkConfigEntity::toNetworkPropertiesList);
     }
 
     @Override
     public Mono<NetworkProperties> getConfig(NetworkType networkType, @Nonnull String id) {
         return reactiveRepository
             .findById(id)
-            .flatMap(conf -> Mono.justOrEmpty(conf.toNetworkProperties()));
+            .flatMap(conf -> Mono.justOrEmpty(conf.toNetworkProperties(Cluster.id())));
     }
 }

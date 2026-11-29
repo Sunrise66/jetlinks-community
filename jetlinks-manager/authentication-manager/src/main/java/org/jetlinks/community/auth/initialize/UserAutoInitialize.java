@@ -23,11 +23,13 @@ import org.hswebframework.web.system.authorization.api.entity.UserEntity;
 import org.hswebframework.web.system.authorization.api.service.reactive.ReactiveUserService;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -43,6 +45,8 @@ public class UserAutoInitialize implements CommandLineRunner {
 
     private final ReactiveUserService userService;
 
+    private final Environment environment;
+
     @Override
     public void run(String... args) throws Exception {
         if (properties.isEnabled() && CollectionUtils.isNotEmpty(properties.getUsers())) {
@@ -50,7 +54,9 @@ public class UserAutoInitialize implements CommandLineRunner {
                 .stream()
                 .filter(user -> StringUtils.hasText(user.getUsername()))
                 .collect(Collectors.toMap(UserEntity::getUsername, user -> user));
-            QueryParamEntity
+            boolean startupLocked = environment.getProperty("jetlinks.cluster.enabled", Boolean.class, false)
+                && environment.getProperty("jetlinks.cluster.startup-ddl-lock.enabled", Boolean.class, true);
+            var initialize = QueryParamEntity
                 .newQuery()
                 .in(UserEntity::getUsername, mapping.keySet())
                 .execute(userService::findUser)
@@ -61,11 +67,15 @@ public class UserAutoInitialize implements CommandLineRunner {
                         .flatMap(user -> initAdminUser(user)
                             .onErrorResume(err -> {
                                 log.error("init user [{}] error", user.getUsername(), err);
-                                return Mono.empty();
+                                return startupLocked ? Mono.error(err) : Mono.empty();
                             }))
                         .then())
-                )
-                .subscribe();
+                );
+            if (startupLocked) {
+                initialize.block(Duration.ofMinutes(2));
+            } else {
+                initialize.subscribe();
+            }
 
         }
     }
