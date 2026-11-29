@@ -19,6 +19,7 @@ import io.scalecube.cluster.Member;
 import org.jetlinks.community.configure.cluster.Cluster;
 import org.jetlinks.rule.engine.api.scheduler.ScheduleJob;
 import org.jetlinks.rule.engine.api.scheduler.Scheduler;
+import org.jetlinks.rule.engine.api.scheduler.SchedulingRule;
 import org.jetlinks.rule.engine.cluster.SchedulerRegistry;
 import org.jetlinks.supports.scalecube.ExtendedCluster;
 import org.junit.jupiter.api.Test;
@@ -44,8 +45,8 @@ class ClusterSchedulerSelectorTest {
         var y = mock(Member.class);
         var z = mock(Member.class);
         when(cluster.members()).thenReturn(List.of(x, y, z));
-        when(cluster.metadata(x)).thenReturn(Optional.of(Map.of(Cluster.TAG_SCHEDULER_ID, "a", "role", "core")));
-        when(cluster.metadata(y)).thenReturn(Optional.of(Map.of(Cluster.TAG_SCHEDULER_ID, "b", "role", "core")));
+        when(cluster.metadata(x)).thenReturn(Optional.of(Map.of(Cluster.TAG_SCHEDULER_ID, "a", "role", "core", "zone", "1", "primary", "true")));
+        when(cluster.metadata(y)).thenReturn(Optional.of(Map.of(Cluster.TAG_SCHEDULER_ID, "b", "role", "core", "zone", "2", "primary", "false")));
         when(cluster.metadata(z)).thenReturn(Optional.of(Map.of(Cluster.TAG_SCHEDULER_ID, "c", "role", "gateway")));
         var selector = new ClusterSchedulerSelector(registry, cluster, Map.of("role", "core"));
         var timer = job("timer");
@@ -53,6 +54,11 @@ class ClusterSchedulerSelectorTest {
         StepVerifier.create(selector.select(Flux.just(a, b, c), timer)).expectNext(b).verifyComplete();
         StepVerifier.create(selector.select(Flux.just(a, c), timer)).expectNext(a).verifyComplete();
         StepVerifier.create(selector.select(Flux.just(a, b, c), device)).expectNext(a, b).verifyComplete();
+
+        var schedule = new SchedulingRule();
+        schedule.setConfiguration(Map.of("tags", Map.of("zone", 1, "primary", true)));
+        device.setSchedulingRule(schedule);
+        StepVerifier.create(selector.select(Flux.just(a, b, c), device)).expectNext(a).verifyComplete();
     }
 
     @Test

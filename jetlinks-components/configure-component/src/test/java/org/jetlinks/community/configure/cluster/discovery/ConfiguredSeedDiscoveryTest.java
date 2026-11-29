@@ -50,7 +50,7 @@ class ConfiguredSeedDiscoveryTest {
     @SuppressWarnings("unchecked")
     void compositeMergesFixedSeedsWithLiveRedisEntriesAndRegistersWithTtl() {
         var props = properties("composite");
-        props.setSeeds(List.of("192.0.2.1:7001"));
+        props.setSeeds(List.of("", "  192.0.2.1:7001  ", " "));
         var redis = mock(ReactiveStringRedisTemplate.class);
         ReactiveValueOperations<String, String> values = mock(ReactiveValueOperations.class);
         ReactiveZSetOperations<String, String> index = mock(ReactiveZSetOperations.class);

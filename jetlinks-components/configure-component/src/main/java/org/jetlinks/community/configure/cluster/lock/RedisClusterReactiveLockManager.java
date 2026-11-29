@@ -25,7 +25,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeoutException;
 import java.util.List;
@@ -70,6 +70,10 @@ public final class RedisClusterReactiveLockManager implements ReactiveLockManage
         }
     }
 
+    private enum LeaseState {
+        WAITING, HELD, CLOSED
+    }
+
     private final class RedisLock implements ReactiveLock {
         private final String key;
         private final LockContext context;
@@ -79,22 +83,26 @@ public final class RedisClusterReactiveLockManager implements ReactiveLockManage
             this.context = new LockContext(key);
         }
 
-        private Mono<Boolean> acquire(String owner) {
-            return Mono.defer(() -> {
-                // Keep observing an issued SET after cancellation so a late acquisition is released.
-                var seen = new AtomicBoolean();
-                var attempt = redis.opsForValue().setIfAbsent(key, owner, lease)
+        private final class LeaseOwner {
+            private final String token = UUID.randomUUID().toString();
+            private final AtomicReference<LeaseState> state = new AtomicReference<>(LeaseState.WAITING);
+
+            private Mono<Boolean> acquire() {
+                return Mono.defer(() -> redis.opsForValue().setIfAbsent(key, token, lease)
                     .timeout(defaultWait.plus(lease))
-                    .cache();
-                return attempt.doOnNext(result -> seen.set(true)).doOnCancel(() -> {
-                    if (!seen.get()) {
-                        attempt.filter(Boolean::booleanValue)
-                            .flatMap(acquired -> release(owner))
-                            .onErrorResume(error -> Mono.empty())
-                            .subscribe();
-                    }
-                });
-            });
+                    .doOnNext(acquired -> {
+                        if (acquired && !state.compareAndSet(LeaseState.WAITING, LeaseState.HELD)) {
+                            release(token).subscribe();
+                        }
+                    })
+                    // Observe the issued SET even if the waiter times out or cancels.
+                    .cache());
+            }
+
+            private Mono<Void> close() {
+                return Mono.defer(() -> state.getAndSet(LeaseState.CLOSED) == LeaseState.HELD
+                    ? release(token) : Mono.empty());
+            }
         }
 
         private Mono<Void> release(String owner) {
@@ -124,18 +132,18 @@ public final class RedisClusterReactiveLockManager implements ReactiveLockManage
                     return Flux.from(job);
                 }
                 return Flux.usingWhen(
-                    Mono.fromSupplier(() -> UUID.randomUUID().toString()),
-                    owner -> acquire(owner)
+                    Mono.fromSupplier(LeaseOwner::new),
+                    owner -> owner.acquire()
                         .filter(Boolean::booleanValue)
                         .repeatWhenEmpty(retry -> retry.concatMap(tick ->
                             Mono.delay(Duration.ofMillis(ThreadLocalRandom.current().nextInt(20, 56)))))
                         .timeout(wait, Mono.error(() -> new AcquireTimeout(key)))
                         .thenMany(Flux.from(job)
-                            .takeUntilOther(renewWhileHeld(owner))
+                            .takeUntilOther(renewWhileHeld(owner.token))
                             .contextWrite(current -> current.put(context, true))),
-                    this::release,
-                    (owner, error) -> release(owner),
-                    this::release);
+                    LeaseOwner::close,
+                    (owner, error) -> owner.close(),
+                    LeaseOwner::close);
             });
         }
 

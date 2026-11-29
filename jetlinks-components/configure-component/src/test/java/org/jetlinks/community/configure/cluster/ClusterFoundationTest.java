@@ -49,10 +49,11 @@ class ClusterFoundationTest {
     void standaloneKeepsNativeBusAndDefaultIdentity() {
         try {
             new ApplicationContextRunner().withUserConfiguration(BootstrapOnly.class)
-                .withPropertyValues("jetlinks.cluster.event-broker.type=redis")
+                .withPropertyValues("jetlinks.cluster.event-broker.type=redis", "jetlinks.cluster.id=previous-standalone-id")
                 .run(context -> {
                     assertEquals("default", Cluster.id());
                     assertEquals("default", Cluster.safeId());
+                    assertEquals("default", context.getEnvironment().getProperty("jetlinks.cluster.id"));
                     var beans = new StaticListableBeanFactory();
                     var properties = new ClusterProperties();
                     properties.getEventBroker().setType("redis");
@@ -102,6 +103,7 @@ class ClusterFoundationTest {
             "JETLINKS_CLUSTER_EXTERNAL_HOST", "10.9.8.7",
             "JETLINKS_CLUSTER_DISCOVERY_K8S_DNS_SERVICE_NAME", "jetlinks.svc.local",
             "JETLINKS_CLUSTER_EVENT_BROKER_TYPE", "redis",
+            "JETLINKS_CLUSTER_EVENT_BROKER_BUFFER_SIZE", "128",
             "JETLINKS_CLUSTER_RULE_ENGINE_SCHEDULER_TAGS_ROLE", "core")));
         var bootstrap = new ClusterBootstrap(env);
         try {
@@ -110,6 +112,8 @@ class ClusterFoundationTest {
             assertEquals("10.9.8.7", bound.getExternalHost());
             assertEquals("jetlinks.svc.local", bound.getDiscovery().getK8sDns().getServiceName());
             assertEquals("redis", bound.eventBrokerType());
+            assertEquals(128, bound.getEventBroker().getBufferSize());
+            assertEquals(4096, new ClusterProperties().getEventBroker().getBufferSize());
             assertEquals(Map.of("role", "core"), bound.getRuleEngine().getSchedulerTags());
         } finally {
             bootstrap.destroy();

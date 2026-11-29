@@ -20,6 +20,7 @@ import com.alibaba.fastjson.JSONObject;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import org.jetlinks.community.authorize.FastSerializableAuthentication;
 import org.jetlinks.core.event.TopicPayload;
 import org.jetlinks.core.Payload;
 import org.jetlinks.core.utils.SerializeUtils;
@@ -49,7 +50,17 @@ final class EventPayloadCodec {
     private static final int JSON_ARRAY = 8;
     private static final int MAX_DEPTH = 32;
     private static final ObjectInputFilter FILTER = ObjectInputFilter.Config.createFilter(
-        "maxdepth=32;maxrefs=100000;maxarray=4194304;java.base/*;org.jetlinks.**;com.alibaba.fastjson.**;!*");
+        "maxdepth=32;maxrefs=100000;maxarray=4194304;java.base/*;org.jetlinks.**;"
+            + "org.hswebframework.web.api.crud.entity.*;"
+            + "org.hswebframework.web.authorization.DefaultDimensionType;"
+            + "org.hswebframework.web.authorization.simple.*;org.hswebframework.web.authorization.access.*;"
+            + "org.hswebframework.ezorm.core.param.**;"
+            + "org.hswebframework.web.dict.*;org.hswebframework.web.i18n.*;!*");
+
+    static {
+        // Install the serializer on receive-only nodes before decoding its wire tag.
+        FastSerializableAuthentication.load();
+    }
 
     static byte[] encode(Object value, Map<String, Object> headers) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();

@@ -20,6 +20,8 @@ import org.jetlinks.core.event.Subscription;
 import org.jetlinks.core.event.TopicPayload;
 import org.jetlinks.core.message.property.ReportPropertyMessage;
 import org.junit.jupiter.api.Test;
+import org.jetlinks.supports.event.InternalEventBus.SubscriptionInfo;
+import reactor.core.publisher.Sinks;
 import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
 
@@ -104,8 +106,8 @@ class ClusterEventBusTest {
     void dropsAtBoundedQueueWithoutWaitingForRemoteDelivery() {
         var network = new Network();
         network.holdDeliveries = true;
-        var sender = new ClusterEventBus("a", network.peer("a"));
-        var receiver = new ClusterEventBus("b", network.peer("b"));
+        var sender = new ClusterEventBus("a", network.peer("a"), 8);
+        var receiver = new ClusterEventBus("b", network.peer("b"), 8);
         var local = new java.util.concurrent.atomic.AtomicInteger();
         var localSubscription = sender.subscribe(Subscription.of("local", "/slow", Subscription.Feature.justLocal))
             .subscribe(payload -> local.incrementAndGet());
@@ -126,6 +128,85 @@ class ClusterEventBusTest {
             sender.shutdown();
             receiver.shutdown();
         }
+    }
+
+    @Test
+    void failingSubscribersDoNotPreventSameOrLowerPriorityDelivery() throws Exception {
+        var network = new Network();
+        var sender = new ClusterEventBus("sender", network.peer("sender"));
+        var receiver = new ClusterEventBus("receiver", network.peer("receiver"));
+        var delivered = new LinkedBlockingQueue<String>();
+        var failures = new java.util.concurrent.atomic.AtomicInteger();
+        String topic = "/dispatch";
+        var route = receiver.subscribe(subscription("route", topic, 2)).subscribe();
+        var matched = receiver.getSubscriptionTable().append(topic);
+
+        // Install the handlers directly to exercise failures at the dispatch boundary.
+        matched.subscribe0(SubscriptionInfo.of(subscription("sync", topic, 1), matched, (info, payload) -> {
+            failures.incrementAndGet();
+            throw new IllegalStateException("synchronous test failure");
+        }));
+        matched.subscribe0(SubscriptionInfo.of(subscription("async", topic, 1), matched, (info, payload) ->
+            Mono.delay(Duration.ofMillis(50)).then(Mono.defer(() -> {
+                failures.incrementAndGet();
+                return Mono.error(new IllegalStateException("asynchronous test failure"));
+            }))));
+        matched.subscribe0(SubscriptionInfo.of(subscription("same-priority", topic, 1), matched, (info, payload) ->
+            Mono.fromRunnable(() -> delivered.add("same-priority"))));
+        matched.subscribe0(SubscriptionInfo.of(subscription("lower-priority", topic, 2), matched, (info, payload) ->
+            Mono.fromRunnable(() -> delivered.add("lower-priority"))));
+
+        try {
+            await().atMost(Duration.ofSeconds(8)).until(() -> sender.publish(topic, "event").block(Duration.ofSeconds(1)) == 1);
+            assertEquals("same-priority", delivered.poll(2, TimeUnit.SECONDS));
+            assertEquals("lower-priority", delivered.poll(2, TimeUnit.SECONDS));
+            assertEquals(2, failures.get());
+        } finally {
+            route.dispose();
+            sender.shutdown();
+            receiver.shutdown();
+        }
+    }
+
+    @Test
+    void longRunningPublisherUsesRoutesAddedAfterSubscription() throws Exception {
+        var network = new Network();
+        var sender = new ClusterEventBus("sender", network.peer("sender"));
+        var existing = new ClusterEventBus("existing", network.peer("existing"));
+        var newPeer = new ClusterEventBus("new", network.peer("new"));
+        var first = new LinkedBlockingQueue<String>();
+        var second = new LinkedBlockingQueue<String>();
+        var events = Sinks.many().unicast().<String>onBackpressureBuffer();
+        String topic = "/moving";
+        var initial = existing.subscribe(subscription("initial", topic, 1), String.class).filter(value -> !value.equals("probe")).subscribe(first::add);
+
+        try {
+            await().atMost(Duration.ofSeconds(8)).until(() -> sender.publish(topic, "probe").block(Duration.ofSeconds(1)) == 1);
+            var publishing = sender.publish(topic, events.asFlux()).toFuture();
+            assertEquals(Sinks.EmitResult.OK, events.tryEmitNext("before"));
+            assertEquals("before", first.poll(2, TimeUnit.SECONDS));
+            var joined = newPeer.subscribe(subscription("joined", topic, 1), String.class).filter(value -> !value.equals("probe")).subscribe(second::add);
+            try {
+                await().atMost(Duration.ofSeconds(8)).until(() -> sender.publish(topic, "probe").block(Duration.ofSeconds(1)) == 2);
+                assertEquals(Sinks.EmitResult.OK, events.tryEmitNext("after"));
+                assertEquals("after", first.poll(2, TimeUnit.SECONDS));
+                assertEquals("after", second.poll(2, TimeUnit.SECONDS));
+                events.tryEmitComplete();
+                publishing.get(2, TimeUnit.SECONDS);
+            } finally {
+                joined.dispose();
+                publishing.cancel(true);
+            }
+        } finally {
+            initial.dispose();
+            sender.shutdown();
+            existing.shutdown();
+            newPeer.shutdown();
+        }
+    }
+
+    private static Subscription subscription(String subscriber, String topic, int priority) {
+        return Subscription.builder().subscriberId(subscriber).topics(topic).justBroker().priority(priority).build();
     }
 
     private static final class Network {

@@ -17,6 +17,7 @@ package org.jetlinks.community.configure.cluster;
 
 import lombok.Getter;
 import lombok.Setter;
+import org.jetlinks.community.configure.cluster.event.ClusterEventBus;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
@@ -91,6 +92,7 @@ public class ClusterProperties {
     @Setter
     public static class EventBroker {
         private String type;
+        private int bufferSize = ClusterEventBus.DEFAULT_BUFFER_SIZE;
     }
 
     @Getter

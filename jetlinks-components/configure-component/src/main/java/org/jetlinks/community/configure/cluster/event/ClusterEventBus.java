@@ -51,6 +51,8 @@ import java.util.UUID;
 
 @Slf4j
 public final class ClusterEventBus extends InternalEventBus {
+    public static final int DEFAULT_BUFFER_SIZE = 4096;
+    private static final int DISPATCH_PREFETCH = 64;
     static final int MAX_FRAME_BYTES = 4 * 1024 * 1024;
     private static final Duration ROUTE_REFRESH = Duration.ofSeconds(5);
     private static final Duration ROUTE_EXPIRY = ROUTE_REFRESH.multipliedBy(4);
@@ -67,18 +69,25 @@ public final class ClusterEventBus extends InternalEventBus {
     private final Cache<String, Boolean> receivedEvents = Caffeine.newBuilder().maximumSize(32_768)
         .expireAfterWrite(Duration.ofSeconds(15)).build();
     private final Sinks.Many<Long> routeChanges = Sinks.many().multicast().directBestEffort();
-    private final Sinks.Many<Outbound> outbound = Sinks.many().unicast()
-        .onBackpressureBuffer(new ArrayBlockingQueue<>(256));
-    private final Sinks.Many<EventEnvelope> inbound = Sinks.many().unicast()
-        .onBackpressureBuffer(new ArrayBlockingQueue<>(256));
+    private final Sinks.Many<Outbound> outbound;
+    private final Sinks.Many<EventEnvelope> inbound;
 
     public ClusterEventBus(String nodeId, ClusterEventBroker broker) {
+        this(nodeId, broker, DEFAULT_BUFFER_SIZE);
+    }
+
+    public ClusterEventBus(String nodeId, ClusterEventBroker broker, int bufferSize) {
+        if (bufferSize <= 0) {
+            throw new IllegalArgumentException("jetlinks.cluster.event-broker.buffer-size must be positive");
+        }
         this.nodeId = nodeId;
         this.broker = broker;
+        outbound = Sinks.many().unicast().onBackpressureBuffer(new ArrayBlockingQueue<>(bufferSize));
+        inbound = Sinks.many().unicast().onBackpressureBuffer(new ArrayBlockingQueue<>(bufferSize));
         try {
-            connections.add(outbound.asFlux().publishOn(Schedulers.parallel(), 1)
+            connections.add(outbound.asFlux().publishOn(Schedulers.parallel(), DISPATCH_PREFETCH)
                 .flatMap(work -> send(work), 16).subscribe());
-            connections.add(inbound.asFlux().publishOn(Schedulers.parallel(), 1)
+            connections.add(inbound.asFlux().publishOn(Schedulers.parallel(), DISPATCH_PREFETCH)
                 .flatMap(event -> dispatch(event).onErrorResume(error -> {
                     reportDrop("receive", error);
                     return Mono.empty();
@@ -194,7 +203,7 @@ public final class ClusterEventBus extends InternalEventBus {
             }
             return Flux.from(events)
                 .flatMap(value -> {
-                    enqueue(path, value, context, destinations);
+                    enqueue(path, value, context, destinations(path));
                     return super.publish(topic, () -> value);
                 })
                 .then(Mono.fromSupplier(() -> (long) destinations.size() + local.size()));
@@ -332,7 +341,12 @@ public final class ClusterEventBus extends InternalEventBus {
             });
             return Flux.fromIterable(ordered.values())
                 .concatMap(items -> Flux.fromIterable(items)
-                    .flatMap(info -> info.getHandler().apply(info, payload)))
+                    .flatMap(info -> Mono.defer(() -> info.getHandler().apply(info, payload))
+                        .onErrorResume(error -> {
+                            log.warn("Cluster event subscriber [{}] failed for topic [{}]",
+                                info.getSubscriber(), event.topic(), error);
+                            return Mono.empty();
+                        })))
                 .then()
                 .contextWrite(TraceHolder.readToContext(Context.empty(), payload.getHeaders()));
         });

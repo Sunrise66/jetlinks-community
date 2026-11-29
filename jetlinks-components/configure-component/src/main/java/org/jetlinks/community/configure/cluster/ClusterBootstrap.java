@@ -15,6 +15,7 @@
  */
 package org.jetlinks.community.configure.cluster;
 
+import io.netty.util.NetUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.jetlinks.core.trace.TraceHolder;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
@@ -70,7 +71,9 @@ final class ClusterBootstrap implements BeanFactoryPostProcessor, DisposableBean
                 log.warn("No non-loopback cluster address was found. Set jetlinks.cluster.external-host explicitly.");
             }
             if (!StringUtils.hasText(properties.getId()) || "default".equals(properties.getId())) {
-                String id = deriveId(host, properties.getPort());
+                Integer externalPort = properties.getExternalPort();
+                int gossipPort = externalPort != null && externalPort > 0 ? externalPort : properties.getPort();
+                String id = deriveId(host, gossipPort);
                 properties.setId(id);
                 log.info("Derived cluster node ID [{}]", id);
             }
@@ -85,8 +88,11 @@ final class ClusterBootstrap implements BeanFactoryPostProcessor, DisposableBean
             if (!environment.containsProperty("rule.engine.server-id")) {
                 resolved.put("rule.engine.server-id", properties.getId());
             }
-            environment.getPropertySources().addFirst(new MapPropertySource("jetlinksClusterIdentity", resolved));
+        } else {
+            properties.setId("default");
+            resolved.put("jetlinks.cluster.id", properties.getId());
         }
+        environment.getPropertySources().addFirst(new MapPropertySource("jetlinksClusterIdentity", resolved));
 
         Cluster.setup(properties.getId(), properties.getName(), properties.getTags());
         Cluster.setup(environment);
@@ -98,7 +104,7 @@ final class ClusterBootstrap implements BeanFactoryPostProcessor, DisposableBean
         String prefix = "jetlinks.cluster.";
         for (String key : List.of("external-host", "external-port", "rpc-port", "rpc-external-host",
             "rpc-external-port", "discovery.k8s-dns.service-name", "discovery.k8s-dns.port",
-            "discovery.refresh-interval", "event-broker.type", "lock.lease-time", "lock.wait-timeout",
+            "discovery.refresh-interval", "event-broker.type", "event-broker.buffer-size", "lock.lease-time", "lock.wait-timeout",
             "data-dir-lock.enabled")) {
             String value = environment.getProperty(prefix + key);
             if (value != null) {
@@ -123,16 +129,23 @@ final class ClusterBootstrap implements BeanFactoryPostProcessor, DisposableBean
     }
 
     private String deriveId(String host, int port) {
-        for (String key : new String[]{"POD_NAME", "HOSTNAME"}) {
-            String value = environment.getProperty(key);
-            if (StringUtils.hasText(value) && !"localhost".equalsIgnoreCase(value)) {
-                return value;
-            }
+        String podName = environment.getProperty("POD_NAME", "").trim();
+        if (StringUtils.hasText(podName)) {
+            return podName;
         }
-        if (!needsHost(host) && port > 0) {
-            return host + ":" + port;
+
+        String hostname = environment.getProperty("HOSTNAME", "").trim();
+        String identityHost = hostname;
+        if (needsHost(identityHost)) {
+            identityHost = NetUtil.isValidIpV4Address(host) || NetUtil.isValidIpV6Address(host)
+                ? host : detectHost();
         }
-        String id = "node-" + UUID.randomUUID().toString().substring(0, 8);
+        if (!needsHost(identityHost) && port > 0) {
+            return identityHost + ":" + port;
+        }
+
+        String prefix = needsHost(identityHost) ? "node" : identityHost;
+        String id = prefix + "-" + UUID.randomUUID().toString().substring(0, 8);
         log.warn("Node ID [{}] will change on restart. Set jetlinks.cluster.id or a fixed Gossip port.", id);
         return id;
     }

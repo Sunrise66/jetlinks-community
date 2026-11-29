@@ -108,11 +108,11 @@ public final class ClusterSchedulerSelector implements SchedulerSelector {
     }
 
     private boolean matchesTags(String schedulerId, ScheduleJob job) {
-        Map<String, Object> filters = new HashMap<>(requiredTags);
+        Map<String, String> filters = new HashMap<>(requiredTags);
         var rule = job.getSchedulingRule();
         if (rule != null && rule.getConfiguration() != null
             && rule.getConfiguration().get("tags") instanceof Map<?, ?> tags) {
-            tags.forEach((key, value) -> filters.put(String.valueOf(key), value));
+            tags.forEach((key, value) -> filters.put(String.valueOf(key), String.valueOf(value)));
         }
         if (filters.isEmpty()) {
             return true;

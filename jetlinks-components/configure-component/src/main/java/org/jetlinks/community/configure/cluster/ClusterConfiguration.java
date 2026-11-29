@@ -160,7 +160,7 @@ public class ClusterConfiguration {
                 .orElseThrow(() -> new IllegalArgumentException("Unknown jetlinks.cluster.event-broker.type: " + type))
                 .create(context);
         };
-        return new ClusterEventBus(properties.getId(), broker);
+        return new ClusterEventBus(properties.getId(), broker, properties.getEventBroker().getBufferSize());
     }
 
     @Bean
@@ -199,7 +199,9 @@ public class ClusterConfiguration {
         ClusterTaskClaims clusterTaskClaims(ClusterProperties properties, ReactiveRedisConnectionFactory factory) {
             var redis = new ReactiveStringRedisTemplate(factory);
             String prefix = "jetlinks:cluster:{" + properties.getName() + "}:scheduled:";
-            return (job, slot, retention) -> redis.opsForValue().setIfAbsent(prefix + job + ":" + slot, "1", retention);
+            return (job, slot, retention) -> redis.opsForValue()
+                .setIfAbsent(prefix + job + ":" + slot, "1", retention)
+                .timeout(Duration.ofSeconds(3));
         }
 
         @Bean(destroyMethod = "close")

@@ -98,7 +98,8 @@ public final class ConfiguredSeedDiscovery implements ClusterSeedDiscovery {
 
     private Mono<List<Address>> discover(boolean initial) {
         Flux<Address> fixed = ("static".equals(type) || "composite".equals(type))
-            ? Flux.fromIterable(properties.getSeeds()).map(Address::from)
+            ? Flux.fromStream(() -> properties.getSeeds().stream().filter(StringUtils::hasText).map(String::trim))
+                .map(Address::from)
             : Flux.empty();
         Flux<Address> dns = usesDns() ? resolveDns(initial) : Flux.empty();
         Flux<Address> registered = redis == null ? Flux.empty() : redisSeeds();

@@ -21,6 +21,7 @@ import org.springframework.data.redis.core.ReactiveValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
 import java.time.Duration;
@@ -72,6 +73,29 @@ class RedisClusterReactiveLockManagerTest {
         StepVerifier.create(second.lock(Mono.just("released").flatMap(value -> second.lock(Mono.just(value)))))
             .expectNext("released").verifyComplete();
         verify(redis.opsForValue(), atLeastOnce()).setIfAbsent(eq("jetlinks:lock:{demo}:alarm"), anyString(), eq(lease));
+    }
+
+    @Test
+    void acquireTimeoutOnlyReleasesIfAnInFlightSetEventuallySucceeds() {
+        var redis = mockRedis();
+        var lock = new RedisClusterReactiveLockManager(redis, "demo", Duration.ofSeconds(2), Duration.ofSeconds(1))
+            .getLock("alarm");
+        var values = redis.opsForValue();
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(Mono.just(false));
+
+        StepVerifier.create(lock.lock(Mono.just("unexpected"), Duration.ofMillis(75)))
+            .expectError(TimeoutException.class).verify(Duration.ofSeconds(2));
+        verify(redis, never()).execute(any(RedisScript.class), anyList(), anyList());
+
+        var delayedSet = Sinks.<Boolean>one();
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(delayedSet.asMono());
+        StepVerifier.create(lock.lock(Mono.just("unexpected"), Duration.ofMillis(75)))
+            .expectError(TimeoutException.class).verify(Duration.ofSeconds(2));
+        verify(redis, never()).execute(any(RedisScript.class), anyList(), anyList());
+
+        assertEquals(Sinks.EmitResult.OK, delayedSet.tryEmitValue(true));
+        await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
+            verify(redis).execute(any(RedisScript.class), eq(List.of("jetlinks:lock:{demo}:alarm")), anyList()));
     }
 
     @SuppressWarnings("unchecked")
