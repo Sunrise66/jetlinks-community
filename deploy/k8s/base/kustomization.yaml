@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: jetlinks
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - headless-service.yaml
+  - service.yaml
+  - ingress.yaml
+  - statefulset.yaml
+  - pdb.yaml
+# Apply a real jetlinks-secrets Secret separately. The example is not deployable.

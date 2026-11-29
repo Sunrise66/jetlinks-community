@@ -1,0 +1,151 @@
+name: jetlinks-cluster
+
+x-jetlinks: &jetlinks
+  image: ${JETLINKS_IMAGE:-jetlinks-community:cluster-local}
+  stop_grace_period: 45s
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  healthcheck:
+    # The application entrypoint already requires Bash. No curl or wget is needed.
+    test:
+      - CMD
+      - bash
+      - -ec
+      - |
+        exec 3<>/dev/tcp/127.0.0.1/8848
+        printf 'GET /actuator/health/readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+        read -r protocol status rest <&3
+        [[ "$$status" == 200 ]]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 180s
+
+x-jetlinks-env: &jetlinks-env
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_DATABASE: jetlinks
+  DB_USERNAME: postgres
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD using the example environment file}
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_DATABASE: "0"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD using the example environment file}
+  ADMIN_USER_PASSWORD: ${ADMIN_USER_PASSWORD:?Set ADMIN_USER_PASSWORD using the example environment file}
+  EXTERNAL_HOST: ${EXTERNAL_HOST:-127.0.0.1}
+  EXTERNAL_PORT: ${HTTP_PORT:-8848}
+  JETLINKS_CLUSTER_ENABLED: "true"
+  JETLINKS_CLUSTER_NAME: ${JETLINKS_CLUSTER_NAME:-jetlinks-local}
+  JETLINKS_CLUSTER_PORT: "7001"
+  JETLINKS_CLUSTER_RPC_PORT: "7002"
+  JETLINKS_CLUSTER_DISCOVERY_TYPE: composite
+  JETLINKS_CLUSTER_SEEDS: jetlinks-node-1:7001,jetlinks-node-2:7001
+  JETLINKS_CLUSTER_EVENT_BROKER_TYPE: scalecube
+  FILE_MANAGER_STORAGE_TYPE: ${FILE_MANAGER_STORAGE_TYPE:-local}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-timescale/timescaledb:latest-pg16}
+    environment:
+      POSTGRES_DB: jetlinks
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD using the example environment file}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, jetlinks]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7.4-alpine}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD using the example environment file}
+    command: ["sh", "-ec", 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  jetlinks-node-1:
+    <<: *jetlinks
+    environment:
+      <<: *jetlinks-env
+      JETLINKS_CLUSTER_ID: node-1
+      JETLINKS_CLUSTER_EXTERNAL_HOST: jetlinks-node-1
+      JETLINKS_CLUSTER_RPC_EXTERNAL_HOST: jetlinks-node-1
+    ports:
+      - "127.0.0.1:${NODE_1_HTTP_PORT:-18848}:8848"
+    volumes:
+      # Never mount the same host directory at /application/data on multiple nodes.
+      - ./data/node-1:/application/data
+
+  jetlinks-node-2:
+    <<: *jetlinks
+    environment:
+      <<: *jetlinks-env
+      JETLINKS_CLUSTER_ID: node-2
+      JETLINKS_CLUSTER_EXTERNAL_HOST: jetlinks-node-2
+      JETLINKS_CLUSTER_RPC_EXTERNAL_HOST: jetlinks-node-2
+    ports:
+      - "127.0.0.1:${NODE_2_HTTP_PORT:-28848}:8848"
+    volumes:
+      - ./data/node-2:/application/data
+
+  jetlinks-node-3:
+    <<: *jetlinks
+    profiles: [3nodes]
+    environment:
+      <<: *jetlinks-env
+      JETLINKS_CLUSTER_ID: node-3
+      JETLINKS_CLUSTER_EXTERNAL_HOST: jetlinks-node-3
+      JETLINKS_CLUSTER_RPC_EXTERNAL_HOST: jetlinks-node-3
+    ports:
+      - "127.0.0.1:${NODE_3_HTTP_PORT:-38848}:8848"
+    volumes:
+      - ./data/node-3:/application/data
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx:1.30.8-alpine}
+    depends_on:
+      jetlinks-node-1:
+        condition: service_healthy
+      jetlinks-node-2:
+        condition: service_healthy
+    ports:
+      - "${LISTEN_IP:-127.0.0.1}:${HTTP_PORT:-8848}:8848"
+      - "${LISTEN_IP:-127.0.0.1}:${MQTT_PORT:-1883}:1883"
+      - "${LISTEN_IP:-127.0.0.1}:${DEVICE_TCP_PORT:-8800}:8800"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8848/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: ${MINIO_IMAGE:-ghcr.io/coollabsio/minio:RELEASE.2025-04-22T22-12-26Z}
+    profiles: [s3]
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-CHANGE_ME_MINIO_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_PASSWORD}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - ./data/minio:/data
+
+  emqx:
+    image: ${EMQX_IMAGE:-emqx/emqx:5.8.8}
+    profiles: [mqtt-client]
+    ports:
+      - "127.0.0.1:${EMQX_MQTT_PORT:-11883}:1883"

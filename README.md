@@ -18,6 +18,8 @@ JetLinks 2.1x 基于Java 17,Spring Boot 3.x,WebFlux,Netty,Vert.x,Reactor等开�
 是一个开箱即用,可二次开发的企业级物联网基础平台。平台实现了物联网相关的众多基础功能,
 能帮助你快速建立物联网相关业务系统。
 
+[集群部署与运维指南](docs/cluster-deployment.md) · [Docker Compose 双节点联调](docker/cluster/README.md)
+
 ## 核心特性
 
 #### 开放源代码
