@@ -22,9 +22,13 @@ import lombok.AllArgsConstructor;
 import org.apache.commons.collections4.CollectionUtils;
 import org.hswebframework.web.authorization.Authentication;
 import org.hswebframework.web.authorization.annotation.Authorize;
+import org.hswebframework.web.authorization.annotation.DeleteAction;
 import org.hswebframework.web.authorization.annotation.Resource;
 import org.hswebframework.web.authorization.annotation.SaveAction;
 import org.hswebframework.web.authorization.exception.AccessDenyException;
+import org.hswebframework.web.authorization.exception.UnAuthorizedException;
+import org.hswebframework.web.exception.BusinessException;
+import org.hswebframework.web.exception.NotFoundException;
 import org.jetlinks.community.io.file.*;
 import org.jetlinks.community.io.utils.FileUtils;
 import org.jetlinks.community.io.utils.ThumbnailUtils;
@@ -132,6 +136,30 @@ public class FileManagerController {
                     FileOption.parse(options)));
     }
 
+
+    @DeleteMapping("/{id}")
+    @Resource(id = FileProperties.PERMISSION_ID, name = "文件管理")
+    @DeleteAction
+    @Operation(summary = "删除文件")
+    public Mono<ResponseEntity<Void>> delete(@PathVariable String id) {
+        return Authentication.currentReactive()
+            .switchIfEmpty(Mono.error(UnAuthorizedException::new))
+            .flatMap(authentication -> {
+                if (!authentication.hasPermission(FileProperties.PERMISSION_ID, "delete")) {
+                    return Mono.error(new AccessDenyException());
+                }
+                if (!StringUtils.hasText(id) || id.indexOf('/') >= 0 || id.indexOf('\\') >= 0
+                    || id.codePoints().anyMatch(Character::isISOControl)) {
+                    return Mono.error(new IllegalArgumentException("Invalid file ID"));
+                }
+                return fileManager.delete(id)
+                    .onErrorMap(BusinessException.class, error ->
+                        "error.file_not_found".equals(error.getOriginalMessage())
+                            ? new NotFoundException(error.getOriginalMessage())
+                            : error)
+                    .thenReturn(ResponseEntity.noContent().build());
+            });
+    }
 
     @GetMapping("/{fileId}")
     @Authorize(ignore = true)

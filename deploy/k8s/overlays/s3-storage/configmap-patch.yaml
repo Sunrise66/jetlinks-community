@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jetlinks-config
+  namespace: jetlinks
+data:
+  # Requires a FileServiceProvider named "s3" installed in the application image.
+  FILE_MANAGER_STORAGE_TYPE: s3

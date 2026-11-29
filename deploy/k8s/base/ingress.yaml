@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: jetlinks
+  annotations:
+    # F5 NGINX Ingress Controller annotation names.
+    nginx.org/websocket-services: jetlinks
+    nginx.org/proxy-read-timeout: "600s"
+    nginx.org/proxy-send-timeout: "600s"
+    nginx.org/client-max-body-size: "100m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [jetlinks.example.com]
+      secretName: jetlinks-tls
+  rules:
+    - host: jetlinks.example.com
+      http:
+        # Restrict external access to /actuator/** at the ingress or gateway.
+        # Allow only internal kubelet probes and monitoring traffic.
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: jetlinks
+                port:
+                  name: http

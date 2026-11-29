@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jetlinks-config
+data:
+  DB_HOST: postgres.database.svc.cluster.local
+  DB_PORT: "5432"
+  DB_DATABASE: jetlinks
+  DB_USERNAME: jetlinks
+  REDIS_HOST: redis.database.svc.cluster.local
+  REDIS_PORT: "6379"
+  REDIS_DATABASE: "0"
+  SPRING_APPLICATION_JSON: '{"api":{"base-path":"https://jetlinks.example.com"}}'
+  JAVA_OPTS: "-XX:MaxRAMPercentage=60"
+  JETLINKS_CLUSTER_ENABLED: "true"
+  JETLINKS_CLUSTER_NAME: jetlinks-prod
+  JETLINKS_CLUSTER_PORT: "7001"
+  JETLINKS_CLUSTER_RPC_PORT: "7002"
+  JETLINKS_CLUSTER_DISCOVERY_TYPE: composite
+  JETLINKS_CLUSTER_DISCOVERY_K8S_DNS_SERVICE_NAME: jetlinks-headless.jetlinks.svc.cluster.local
+  JETLINKS_CLUSTER_DISCOVERY_K8S_DNS_PORT: "7001"
+  JETLINKS_CLUSTER_EVENT_BROKER_TYPE: scalecube
+  FILE_MANAGER_STORAGE_TYPE: local
