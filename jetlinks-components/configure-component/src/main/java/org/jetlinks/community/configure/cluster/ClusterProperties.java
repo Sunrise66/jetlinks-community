@@ -65,6 +65,29 @@ public class ClusterProperties {
     private final Lock lock = new Lock();
     private final DataDirLock dataDirLock = new DataDirLock();
     private final RuleEngine ruleEngine = new RuleEngine();
+    private final StartupDdlLock startupDdlLock = new StartupDdlLock();
+    private final Session session = new Session();
+
+    @Getter
+    @Setter
+    public static class StartupDdlLock {
+        private boolean enabled = true;
+        private Duration waitTimeout = Duration.ofSeconds(120);
+        private Duration leaseTime = Duration.ofSeconds(180);
+    }
+
+    @Getter
+    public static class Session {
+        private final OfflineCompensation offlineCompensation = new OfflineCompensation();
+    }
+
+    @Getter
+    @Setter
+    public static class OfflineCompensation {
+        private boolean enabled = true;
+        private Duration gracePeriod = Duration.ofSeconds(60);
+        private int scanBatchSize = 200;
+    }
 
     @Getter
     @Setter
