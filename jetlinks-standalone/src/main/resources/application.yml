@@ -139,7 +139,7 @@ api:
     base-path: http://${EXTERNAL_HOST:127.0.0.1}:${EXTERNAL_PORT:${server.port}}
 
 jetlinks:
-    server-id: ${spring.application.name}:${server.port} #设备服务网关服务ID,不同服务请设置不同的ID
+    server-id: ${jetlinks.cluster.resolved-server-id:${spring.application.name}:${server.port}} #设备服务网关服务ID,不同服务请设置不同的ID
     logging:
         system:
             context:
@@ -162,7 +162,7 @@ jetlinks:
                 type: admin
 rule:
     engine:
-        server-id: ${jetlinks.server-id}
+        server-id: ${jetlinks.cluster.resolved-server-id:${jetlinks.server-id}}
         server-name: ${spring.application.name}
 logging:
     level:

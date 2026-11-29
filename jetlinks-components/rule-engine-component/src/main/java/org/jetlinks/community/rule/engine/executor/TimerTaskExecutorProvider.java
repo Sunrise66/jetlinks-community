@@ -15,8 +15,8 @@
  */
 package org.jetlinks.community.rule.engine.executor;
 
-import lombok.AllArgsConstructor;
 import org.hswebframework.web.bean.FastBeanCopier;
+import org.jetlinks.community.lock.ClusterTaskClaims;
 import org.jetlinks.community.TimerSpec;
 import org.jetlinks.rule.engine.api.RuleConstants;
 import org.jetlinks.rule.engine.api.RuleData;
@@ -25,6 +25,8 @@ import org.jetlinks.rule.engine.api.task.Task;
 import org.jetlinks.rule.engine.api.task.TaskExecutor;
 import org.jetlinks.rule.engine.api.task.TaskExecutorProvider;
 import org.jetlinks.rule.engine.defaults.AbstractTaskExecutor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
@@ -35,19 +37,28 @@ import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.ZonedDateTime;
-import java.util.Date;
-import java.util.HashMap;
-import java.util.Map;
+import java.time.ZoneId;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.Date;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.HashMap;
+import java.util.Map;
 
 @Component
-@AllArgsConstructor
 public class TimerTaskExecutorProvider implements TaskExecutorProvider {
+    private final ClusterTaskClaims claims;
+
+    public TimerTaskExecutorProvider() {
+        this.claims = null;
+    }
+
+    @Autowired
+    public TimerTaskExecutorProvider(ObjectProvider<ClusterTaskClaims> claims) {
+        this.claims = claims.getIfAvailable();
+    }
 
     @Override
     public String getExecutor() {
@@ -56,15 +67,17 @@ public class TimerTaskExecutorProvider implements TaskExecutorProvider {
 
     @Override
     public Mono<TaskExecutor> createTask(ExecutionContext context) {
-        return Mono.just(new TimerTaskExecutor(context));
+        return Mono.just(new TimerTaskExecutor(context, claims));
     }
 
     static class TimerTaskExecutor extends AbstractTaskExecutor {
 
         TimerSpec spec;
+        private final ClusterTaskClaims claims;
 
-        public TimerTaskExecutor(ExecutionContext context) {
+        public TimerTaskExecutor(ExecutionContext context, ClusterTaskClaims claims) {
             super(context);
+            this.claims = claims;
             spec = FastBeanCopier.copy(context.getJob().getConfiguration(), new TimerSpec());
         }
 
@@ -79,24 +92,34 @@ public class TimerTaskExecutorProvider implements TaskExecutorProvider {
         }
 
         private Disposable execute() {
-            return spec
-                .flux()
+            if (claims == null) {
+                return spec.flux().onBackpressureDrop().concatMap(this::emit).subscribe();
+            }
+            var job = context.getJob();
+            String key = "rule:timer:" + job.getInstanceId() + ":" + job.getNodeId();
+            return spec.scheduledTicks()
                 .onBackpressureDrop()
-                .concatMap(t -> {
-                    Map<String, Object> data = new HashMap<>();
-                    long currentTime = System.currentTimeMillis();
-                    data.put("timestamp", currentTime);
-                    data.put("_now", currentTime);
-                    data.put("times", t);
-                    RuleData ruleData = context.newRuleData(data);
-                    return context
-                        .getOutput()
-                        .write(ruleData)
-                        .then(context.fireEvent(RuleConstants.Event.result, ruleData))
-                        .onErrorResume(err -> context.onError(err, null).then(Mono.empty()))
-                        .as(tracer());
-                })
+                .concatMap(tick -> claims.claim(key, tick.scheduledAtMillis() / 1000, Duration.ofMinutes(2))
+                    .filter(Boolean::booleanValue)
+                    .flatMap(claimed -> emit(tick.index()))
+                    .onErrorResume(error -> context.onError(error, null).then()), 0)
                 .subscribe();
+        }
+
+        private Mono<Void> emit(long index) {
+            return Mono.defer(() -> {
+                Map<String, Object> data = new HashMap<>();
+                long currentTime = System.currentTimeMillis();
+                data.put("timestamp", currentTime);
+                data.put("_now", currentTime);
+                data.put("times", index);
+                RuleData ruleData = context.newRuleData(data);
+                return context.getOutput()
+                    .write(ruleData)
+                    .then(context.fireEvent(RuleConstants.Event.result, ruleData)).then();
+            })
+                .onErrorResume(error -> context.onError(error, null).then())
+                .as(tracer());
         }
 
         @Override

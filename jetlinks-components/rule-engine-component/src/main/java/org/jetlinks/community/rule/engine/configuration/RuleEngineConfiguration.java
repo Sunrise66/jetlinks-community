@@ -17,13 +17,15 @@ package org.jetlinks.community.rule.engine.configuration;
 
 import lombok.extern.slf4j.Slf4j;
 import org.hswebframework.ezorm.rdb.mapping.ReactiveRepository;
+import org.jetlinks.community.configure.cluster.ClusterProperties;
 import org.jetlinks.community.configure.device.DeviceClusterConfiguration;
 import org.jetlinks.community.rule.engine.cluster.ClusterSchedulerLoadBalancer;
+import org.jetlinks.community.rule.engine.cluster.ClusterSchedulerSelector;
 import org.jetlinks.community.rule.engine.commons.ShakeLimitProvider;
 import org.jetlinks.community.rule.engine.commons.TermsConditionEvaluator;
 import org.jetlinks.community.rule.engine.entity.TaskSnapshotEntity;
-import org.jetlinks.community.rule.engine.executor.DeviceSelectorBuilder;
 import org.jetlinks.community.rule.engine.executor.device.DeviceDataTaskExecutorProvider;
+import org.jetlinks.community.rule.engine.executor.DeviceSelectorBuilder;
 import org.jetlinks.community.rule.engine.io.EventBusRuleIOManager;
 import org.jetlinks.community.rule.engine.log.TimeSeriesRuleEngineLogService;
 import org.jetlinks.community.rule.engine.repository.LocalTaskSnapshotRepository;
@@ -41,24 +43,25 @@ import org.jetlinks.rule.engine.api.task.ConditionEvaluator;
 import org.jetlinks.rule.engine.api.worker.Worker;
 import org.jetlinks.rule.engine.cluster.ClusterRuleEngine;
 import org.jetlinks.rule.engine.cluster.RuleInstanceRepository;
+import org.jetlinks.rule.engine.cluster.scheduler.ClusterRpcSchedulerRegistry;
 import org.jetlinks.rule.engine.cluster.SchedulerRegistry;
 import org.jetlinks.rule.engine.cluster.TaskSnapshotRepository;
-import org.jetlinks.rule.engine.cluster.scheduler.ClusterRpcSchedulerRegistry;
 import org.jetlinks.rule.engine.condition.ConditionEvaluatorStrategy;
 import org.jetlinks.rule.engine.condition.DefaultConditionEvaluator;
 import org.jetlinks.rule.engine.condition.supports.DefaultScriptEvaluator;
 import org.jetlinks.rule.engine.condition.supports.ScriptConditionEvaluatorStrategy;
 import org.jetlinks.rule.engine.condition.supports.ScriptEvaluator;
 import org.jetlinks.rule.engine.defaults.LocalScheduler;
-import org.jetlinks.rule.engine.model.DefaultRuleModelParser;
 import org.jetlinks.rule.engine.model.antv.AntVG6RuleModelParserStrategy;
+import org.jetlinks.rule.engine.model.DefaultRuleModelParser;
+import org.jetlinks.supports.scalecube.ExtendedCluster;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.ApplicationContext;
 
 @AutoConfiguration(after = {DeviceClusterConfiguration.class, ThingsConfiguration.class})
 @Slf4j
@@ -97,7 +100,13 @@ public class RuleEngineConfiguration {
 
 
     @Bean
-    public SchedulerSelector schedulerSelector() {
+    public SchedulerSelector schedulerSelector(ClusterProperties properties,
+                                               ObjectProvider<SchedulerRegistry> registry,
+                                               ObjectProvider<ExtendedCluster> cluster) {
+        if (properties.isEnabled()) {
+            return new ClusterSchedulerSelector(registry.getObject(), cluster.getObject(),
+                properties.getRuleEngine().getSchedulerTags());
+        }
         return SchedulerSelector.selectAll;
     }
 

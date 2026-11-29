@@ -17,36 +17,37 @@ package org.jetlinks.community.plugin.configuration;
 
 import org.hswebframework.ezorm.rdb.mapping.ReactiveRepository;
 import org.hswebframework.web.crud.annotation.EnableEasyormRepository;
+import org.jetlinks.community.gateway.DeviceGatewayManager;
+import org.jetlinks.community.lock.ClusterTaskClaims;
+import org.jetlinks.community.plugin.context.SpringServiceRegistry;
+import org.jetlinks.community.plugin.device.DefaultPluginDeviceManager;
+import org.jetlinks.community.plugin.device.PluginDeviceGatewayProvider;
+import org.jetlinks.community.plugin.device.PluginDeviceGatewayServiceImpl;
 import org.jetlinks.community.plugin.impl.*;
+import org.jetlinks.community.plugin.impl.id.DefaultPluginDataIdMapper;
+import org.jetlinks.community.plugin.impl.id.PluginDataIdMappingEntity;
+import org.jetlinks.community.plugin.impl.jar.JarPluginDriverInstallerProvider;
+import org.jetlinks.community.plugin.PluginDriverInstaller;
+import org.jetlinks.community.plugin.PluginDriverManager;
+import org.jetlinks.community.reference.DataReferenceManager;
 import org.jetlinks.core.config.ConfigStorageManager;
 import org.jetlinks.core.device.DeviceRegistry;
 import org.jetlinks.core.device.session.DeviceSessionManager;
 import org.jetlinks.core.event.EventBus;
 import org.jetlinks.plugin.core.PluginRegistry;
 import org.jetlinks.plugin.core.ServiceRegistry;
-import org.jetlinks.plugin.internal.PluginDataIdMapper;
 import org.jetlinks.plugin.internal.device.PluginDeviceGatewayService;
 import org.jetlinks.plugin.internal.device.PluginDeviceManager;
-import org.jetlinks.community.gateway.DeviceGatewayManager;
-import org.jetlinks.community.plugin.PluginDriverInstaller;
-import org.jetlinks.community.plugin.PluginDriverManager;
-import org.jetlinks.community.plugin.context.SpringServiceRegistry;
-import org.jetlinks.community.plugin.device.DefaultPluginDeviceManager;
-import org.jetlinks.community.plugin.device.PluginDeviceGatewayProvider;
-import org.jetlinks.community.plugin.device.PluginDeviceGatewayServiceImpl;
-import org.jetlinks.community.plugin.impl.id.DefaultPluginDataIdMapper;
-import org.jetlinks.community.plugin.impl.id.PluginDataIdMappingEntity;
-import org.jetlinks.community.plugin.impl.jar.JarPluginDriverInstallerProvider;
-import org.jetlinks.community.reference.DataReferenceManager;
+import org.jetlinks.plugin.internal.PluginDataIdMapper;
 import org.jetlinks.supports.server.DecodedClientMessageHandler;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.context.ApplicationContext;
 import org.springframework.web.reactive.function.client.WebClient;
 
 @AutoConfiguration
@@ -136,14 +137,16 @@ public class PluginAutoConfiguration {
                                                                        PluginDataIdMapper idMapper,
                                                                        DeviceRegistry deviceRegistry,
                                                                        PluginDeviceGatewayService gatewayService,
-                                                                       EventBus eventBus) {
+                                                                       EventBus eventBus,
+                                                                       ObjectProvider<ClusterTaskClaims> claims) {
             return new PluginDeviceGatewayProvider(registry,
                                                    driverManager,
                                                    serviceRegistry,
                                                    idMapper,
                                                    deviceRegistry,
                                                    gatewayService,
-                                                   eventBus);
+                                                   eventBus,
+                                                   claims.getIfAvailable());
         }
 
         @Bean

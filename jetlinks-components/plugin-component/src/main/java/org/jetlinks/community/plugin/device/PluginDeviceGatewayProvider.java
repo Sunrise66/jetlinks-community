@@ -17,16 +17,26 @@ package org.jetlinks.community.plugin.device;
 
 import org.hswebframework.web.exception.BusinessException;
 import org.hswebframework.web.i18n.LocaleUtils;
+import org.jetlinks.community.codec.Serializers;
+import org.jetlinks.community.gateway.DeviceGateway;
+import org.jetlinks.community.gateway.supports.DeviceGatewayProperties;
+import org.jetlinks.community.gateway.supports.DeviceGatewayProvider;
+import org.jetlinks.community.lock.ClusterTaskClaims;
+import org.jetlinks.community.plugin.context.*;
 import org.jetlinks.community.plugin.InternalPluginRegistry;
+import org.jetlinks.community.plugin.monitor.PluginMonitorHelper;
+import org.jetlinks.community.plugin.PluginDriverManager;
+import org.jetlinks.community.plugin.utils.PluginUtils;
+import org.jetlinks.community.PropertyConstants;
 import org.jetlinks.core.defaults.CompositeProtocolSupport;
 import org.jetlinks.core.device.DeviceOperator;
 import org.jetlinks.core.device.DeviceRegistry;
 import org.jetlinks.core.enums.ErrorCode;
 import org.jetlinks.core.event.EventBus;
 import org.jetlinks.core.exception.DeviceOperationException;
+import org.jetlinks.core.message.codec.*;
 import org.jetlinks.core.message.DeviceMessage;
 import org.jetlinks.core.message.Message;
-import org.jetlinks.core.message.codec.*;
 import org.jetlinks.core.monitor.Monitor;
 import org.jetlinks.core.server.session.DeviceSessionProvider;
 import org.jetlinks.core.server.session.DeviceSessionProviders;
@@ -35,29 +45,20 @@ import org.jetlinks.plugin.core.Plugin;
 import org.jetlinks.plugin.core.PluginDriver;
 import org.jetlinks.plugin.core.PluginRegistry;
 import org.jetlinks.plugin.core.ServiceRegistry;
-import org.jetlinks.plugin.internal.InternalPluginType;
-import org.jetlinks.plugin.internal.PluginDataIdMapper;
 import org.jetlinks.plugin.internal.device.DeviceGatewayPlugin;
 import org.jetlinks.plugin.internal.device.PluginDeviceGatewayService;
-import org.jetlinks.community.PropertyConstants;
-import org.jetlinks.community.codec.Serializers;
-import org.jetlinks.community.gateway.DeviceGateway;
-import org.jetlinks.community.gateway.supports.DeviceGatewayProperties;
-import org.jetlinks.community.gateway.supports.DeviceGatewayProvider;
-import org.jetlinks.community.plugin.PluginDriverManager;
-import org.jetlinks.community.plugin.context.*;
-import org.jetlinks.community.plugin.monitor.PluginMonitorHelper;
-import org.jetlinks.community.plugin.utils.PluginUtils;
+import org.jetlinks.plugin.internal.InternalPluginType;
+import org.jetlinks.plugin.internal.PluginDataIdMapper;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
-import javax.annotation.Nonnull;
 import java.io.*;
 import java.util.Arrays;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.Map;
+import javax.annotation.Nonnull;
 
 public class PluginDeviceGatewayProvider extends CompositeProtocolSupport
     implements DeviceGatewayProvider, DeviceSessionProvider, InternalPluginRegistry {
@@ -70,6 +71,7 @@ public class PluginDeviceGatewayProvider extends CompositeProtocolSupport
     private final ServiceRegistry serviceRegistry;
     private final PluginDataIdMapper idMapper;
     private final EventBus eventBus;
+    private final ClusterTaskClaims claims;
 
     private final PluginDeviceGatewayService gatewayService;
 
@@ -84,6 +86,17 @@ public class PluginDeviceGatewayProvider extends CompositeProtocolSupport
                                        DeviceRegistry deviceRegistry,
                                        PluginDeviceGatewayService gatewayService,
                                        EventBus eventBus) {
+        this(registry, driverManager, serviceRegistry, idMapper, deviceRegistry, gatewayService, eventBus, null);
+    }
+
+    public PluginDeviceGatewayProvider(PluginRegistry registry,
+                                       PluginDriverManager driverManager,
+                                       ServiceRegistry serviceRegistry,
+                                       PluginDataIdMapper idMapper,
+                                       DeviceRegistry deviceRegistry,
+                                       PluginDeviceGatewayService gatewayService,
+                                       EventBus eventBus,
+                                       ClusterTaskClaims claims) {
         this.registry = registry;
         this.deviceRegistry = deviceRegistry;
         this.driverManager = driverManager;
@@ -91,6 +104,7 @@ public class PluginDeviceGatewayProvider extends CompositeProtocolSupport
         this.idMapper = idMapper;
         this.gatewayService = gatewayService;
         this.eventBus = eventBus;
+        this.claims = claims;
         setId(PROVIDER);
         setName("插件设备接入");
 
@@ -185,7 +199,7 @@ public class PluginDeviceGatewayProvider extends CompositeProtocolSupport
 
         Monitor monitor = PluginMonitorHelper.createMonitor(eventBus,driver.getType().getId(), properties.getId());
 
-        ClusterPluginScheduler scheduler = new ClusterPluginScheduler(properties.getId(), monitor);
+        ClusterPluginScheduler scheduler = new ClusterPluginScheduler(properties.getId(), monitor, claims);
 
         return driver
             .createPlugin(

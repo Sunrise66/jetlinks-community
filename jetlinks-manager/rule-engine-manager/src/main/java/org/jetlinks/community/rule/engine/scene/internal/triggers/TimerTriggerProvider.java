@@ -22,24 +22,26 @@ import org.hswebframework.ezorm.rdb.operator.builder.fragments.EmptySqlFragments
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.SqlFragments;
 import org.hswebframework.web.bean.FastBeanCopier;
 import org.hswebframework.web.i18n.LocaleUtils;
-import org.jetlinks.core.metadata.types.DateTimeType;
 import org.jetlinks.community.reactorql.term.FixedTermTypeSupport;
 import org.jetlinks.community.reactorql.term.TermTypes;
+import org.jetlinks.community.rule.engine.cluster.ClusterSchedulerSelector;
 import org.jetlinks.community.rule.engine.scene.SceneTriggerProvider;
-import org.jetlinks.community.rule.engine.scene.Variable;
 import org.jetlinks.community.rule.engine.scene.term.TermColumn;
+import org.jetlinks.community.rule.engine.scene.Variable;
 import org.jetlinks.community.terms.I18nSpec;
 import org.jetlinks.community.terms.TermSpec;
+import org.jetlinks.core.metadata.types.DateTimeType;
 import org.jetlinks.rule.engine.api.model.RuleModel;
 import org.jetlinks.rule.engine.api.model.RuleNodeModel;
+import org.jetlinks.rule.engine.api.scheduler.SchedulingRule;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.Collections;
+import java.util.function.BiConsumer;
 import java.util.HashMap;
 import java.util.List;
-import java.util.function.BiConsumer;
 
 import static org.jetlinks.community.rule.engine.scene.SceneRule.TRIGGER_TYPE;
 
@@ -128,7 +130,9 @@ public class TimerTriggerProvider implements SceneTriggerProvider<TimerTrigger> 
         timerNode.setId("scene:timer");
         timerNode.setName("定时触发场景");
         timerNode.setExecutor("timer");
-        //使用最小负载节点来执行定时
+        SchedulingRule schedulingRule = new SchedulingRule();
+        schedulingRule.setType(ClusterSchedulerSelector.MINIMUM_LOAD);
+        timerNode.setSchedulingRule(schedulingRule);
         timerNode.setConfiguration(FastBeanCopier.copy(config, new HashMap<>()));
         model.getNodes().add(timerNode);
         //定时->场景

@@ -27,6 +27,7 @@ public class Cluster {
 
     public static final String TAG_NAME = "name";
     public static final String TAG_ID = "id";
+    public static final String TAG_SCHEDULER_ID = "_schedulerId";
     private static String ID = "default";
     private static String SAFE_ID = "default";
 
@@ -63,7 +64,11 @@ public class Cluster {
 
     public static synchronized void setup(Environment env){
         Map<String, String> _tags = new HashMap<>(TAGS);
-        _tags.put("port",env.getProperty("server.port"));
+        String port = env.getProperty("server.port");
+        if (port != null) {
+            _tags.putIfAbsent("port", port);
+        }
+        TAGS = Collections.unmodifiableMap(_tags);
 
     }
 

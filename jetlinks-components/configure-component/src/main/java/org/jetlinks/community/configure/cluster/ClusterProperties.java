@@ -17,23 +17,26 @@ package org.jetlinks.community.configure.cluster;
 
 import lombok.Getter;
 import lombok.Setter;
-import org.jetlinks.core.trace.TraceHolder;
+import org.jetlinks.community.configure.cluster.event.ClusterEventBus;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 @ConfigurationProperties(prefix = "jetlinks.cluster")
 @Getter
 @Setter
 public class ClusterProperties {
 
-    private static String NAME = "default";
+    private boolean enabled;
 
     private String id = "default";
 
-    private String name = NAME;
+    private String name = "default";
 
     //集群节点对外暴露的host
     private String externalHost = "127.0.0.1";
@@ -55,20 +58,76 @@ public class ClusterProperties {
 
     private List<String> seeds = new ArrayList<>();
 
-    public void setId(String id) {
-        this.id = id;
-        Cluster.setup(id, id, Collections.emptyMap());
-        TraceHolder.setupGlobalName(id);
+
+    private Map<String, String> tags = new LinkedHashMap<>();
+    private final Discovery discovery = new Discovery();
+    private final EventBroker eventBroker = new EventBroker();
+    private final Lock lock = new Lock();
+    private final DataDirLock dataDirLock = new DataDirLock();
+    private final RuleEngine ruleEngine = new RuleEngine();
+
+    @Getter
+    @Setter
+    public static class Discovery {
+        private String type;
+        private Duration refreshInterval = Duration.ofSeconds(30);
+        private final Redis redis = new Redis();
+        private final K8sDns k8sDns = new K8sDns();
+
+        @Getter
+        @Setter
+        public static class Redis {
+            private Duration ttl = Duration.ofSeconds(30);
+        }
+
+        @Getter
+        @Setter
+        public static class K8sDns {
+            private String serviceName = "";
+            private int port;
+        }
     }
 
-    public void setName(String name) {
-        this.name = name;
-        NAME = name;
+    @Getter
+    @Setter
+    public static class EventBroker {
+        private String type;
+        private int bufferSize = ClusterEventBus.DEFAULT_BUFFER_SIZE;
+    }
+
+    @Getter
+    @Setter
+    public static class Lock {
+        private String type;
+        private Duration leaseTime = Duration.ofSeconds(30);
+        private Duration waitTimeout = Duration.ofSeconds(10);
+    }
+
+    @Getter
+    @Setter
+    public static class DataDirLock {
+        private boolean enabled = true;
+    }
+
+    @Getter
+    @Setter
+    public static class RuleEngine {
+        private Map<String, String> schedulerTags = new LinkedHashMap<>();
+    }
+
+    public String discoveryType() {
+        return enabled ? Objects.requireNonNullElse(discovery.type, "composite") : "static";
+    }
+
+    public String eventBrokerType() {
+        return enabled ? Objects.requireNonNullElse(eventBroker.type, "scalecube") : "none";
+    }
+
+    public String lockType() {
+        return enabled ? Objects.requireNonNullElse(lock.type, "redis") : "local";
     }
 
     public static String globalName() {
-        return NAME;
+        return Cluster.name();
     }
-
-
 }
