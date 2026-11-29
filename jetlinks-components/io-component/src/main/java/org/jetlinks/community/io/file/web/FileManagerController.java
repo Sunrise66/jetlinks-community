@@ -22,9 +22,11 @@ import lombok.AllArgsConstructor;
 import org.apache.commons.collections4.CollectionUtils;
 import org.hswebframework.web.authorization.Authentication;
 import org.hswebframework.web.authorization.annotation.Authorize;
+import org.hswebframework.web.authorization.annotation.DeleteAction;
 import org.hswebframework.web.authorization.annotation.Resource;
 import org.hswebframework.web.authorization.annotation.SaveAction;
 import org.hswebframework.web.authorization.exception.AccessDenyException;
+import org.hswebframework.web.exception.BusinessException;
 import org.jetlinks.community.io.file.*;
 import org.jetlinks.community.io.utils.FileUtils;
 import org.jetlinks.community.io.utils.ThumbnailUtils;
@@ -33,6 +35,7 @@ import org.springframework.http.*;
 import org.springframework.http.codec.multipart.FilePart;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -132,6 +135,30 @@ public class FileManagerController {
                     FileOption.parse(options)));
     }
 
+
+    @DeleteMapping("/{id}")
+    @Resource(id = FileProperties.PERMISSION_ID, name = "文件管理")
+    @DeleteAction
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary = "删除文件")
+    public Mono<Void> delete(@PathVariable String id) {
+        return Authentication.currentReactive()
+            .switchIfEmpty(Mono.error(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED)))
+            .flatMap(authentication -> {
+                if (!authentication.hasPermission(FileProperties.PERMISSION_ID, "delete")) {
+                    return Mono.error(new ResponseStatusException(HttpStatus.FORBIDDEN));
+                }
+                if (!StringUtils.hasText(id) || id.indexOf('/') >= 0 || id.indexOf('\\') >= 0
+                    || id.codePoints().anyMatch(Character::isISOControl)) {
+                    return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid file ID"));
+                }
+                return fileManager.delete(id)
+                    .onErrorMap(BusinessException.class, error ->
+                        "error.file_not_found".equals(error.getOriginalMessage())
+                            ? new ResponseStatusException(HttpStatus.NOT_FOUND, "File not found", error)
+                            : error);
+            });
+    }
 
     @GetMapping("/{fileId}")
     @Authorize(ignore = true)
