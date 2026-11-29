@@ -85,7 +85,7 @@ K8s 还需允许 Pod 访问集群 DNS。MQTT/TCP 的监听器在设备网关配�
 
 集群模式默认对齐设备服务与规则调度的节点 ID。检查显式设置的 `jetlinks.server-id` 或 `rule.engine.server-id`，避免复用同一值。探针为 `/actuator/health/liveness` 和 `/actuator/health/readiness`，免登录，返回原生 JSON。Readiness 联检 R2DBC、Redis 和集群/RPC 启动状态，摘流或故障时返回 503。
 
-MQTT 区分空主题层级。自动共享订阅会把 `/device/+/up` 发为 `$share/<组>//device/+/up`，把 `device/+/up` 发为 `$share/<组>/device/+/up`。接收侧只剥离共享前缀，业务仍看到对应的原始主题层级。 [MQTT 5.0 $4.7 与 $4.8.2](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+MQTT 区分空主题层级。自动共享订阅会把 `/device/+/up` 发为 `$share/<组>//device/+/up`，把 `device/+/up` 发为 `$share/<组>/device/+/up`。接收侧只剥离共享前缀，业务仍看到对应的原始主题层级。 [MQTT 5.0 §4.7 与 §4.8.2](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
 
 ## Docker Compose 本地联调
 
@@ -140,7 +140,7 @@ Downward API 注入 Pod 名和 IP。两个传输端口通过 Headless Service �
 - **Sentinel**。按 Spring Boot 的 `spring.data.redis.sentinel.master` 和 `spring.data.redis.sentinel.nodes` 配置发现入口，环境变量为 `SPRING_DATA_REDIS_SENTINEL_MASTER`、`SPRING_DATA_REDIS_SENTINEL_NODES`。Redis 数据节点与 Sentinel 的认证分别按实际拓扑配置。
 - **Cluster**。以 `spring.data.redis.cluster.nodes`（`SPRING_DATA_REDIS_CLUSTER_NODES`）配置节点列表，使用 DB 0，并确保所有宣告的槽位节点可达。集群发现、分布式锁和分片归属/进度等实现使用带 `{clusterName}` 的键，相关 Lua 在单键上执行。Hash Tag 约束槽位，延迟和分片负载需要结合业务流量评估。
 
-单实例是 Compose 联调拓扑。Sentinel 切主、Redis Cluster 重分片，以及 Redis EventBroker 在具体拓扑上的订阅恢复需要依照目标环境做专项验收。 [Spring Boot Redis 属性](https://docs.spring.io/spring-boot/3.4/appendix/application-properties/index.html#appendix.application-properties.data.spring.data.redis.cluster.nodes) · [Redis Cluster Hash Tags](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags)
+单实例是 Compose 联调拓扑。Sentinel 切主、Redis Cluster 重分片，以及 Redis EventBroker 在具体拓扑上的订阅恢复需要依照目标环境做专项验收。 [Spring Boot Redis 属性](https://docs.spring.io/spring-boot/3.4/appendix/application-properties/index.html#application-properties.data.spring.data.redis.cluster.nodes) · [Redis Cluster Hash Tags](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags)
 
 ## 存量单机升级
 

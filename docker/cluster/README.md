@@ -38,7 +38,7 @@ docker compose --env-file .env exec -T nginx nginx -t
 
 ## 验收
 
-安装 Bash、curl、jq、sha256sum 和 Docker Compose v2。在 `docker/cluster` 执行：
+安装 Bash、curl、jq 和 Docker Compose v2。SHA-256 校验需要 `sha256sum` 或 macOS 自带的 `shasum`。在 `docker/cluster` 执行：
 
 ```bash
 ./verify-cluster.sh

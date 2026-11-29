@@ -16,6 +16,8 @@ spec:
   rules:
     - host: jetlinks.example.com
       http:
+        # Restrict external access to /actuator/** at the ingress or gateway.
+        # Allow only internal kubelet probes and monitoring traffic.
         paths:
           - path: /
             pathType: Prefix

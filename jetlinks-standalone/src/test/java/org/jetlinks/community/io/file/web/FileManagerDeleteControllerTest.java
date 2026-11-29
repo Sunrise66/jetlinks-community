@@ -18,20 +18,54 @@ package org.jetlinks.community.io.file.web;
 import org.hswebframework.web.authorization.Authentication;
 import org.hswebframework.web.authorization.annotation.DeleteAction;
 import org.hswebframework.web.authorization.annotation.Resource;
+import org.hswebframework.web.crud.web.CommonWebFluxConfiguration;
 import org.hswebframework.web.exception.BusinessException;
 import org.jetlinks.community.io.file.FileManager;
 import org.jetlinks.community.io.file.FileProperties;
+import org.jetlinks.community.web.ErrorControllerAdvice;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
+import org.springframework.boot.autoconfigure.http.codec.CodecsAutoConfiguration;
+import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
+import org.springframework.boot.autoconfigure.web.reactive.HttpHandlerAutoConfiguration;
+import org.springframework.boot.autoconfigure.web.reactive.ReactiveWebServerFactoryAutoConfiguration;
+import org.springframework.boot.autoconfigure.web.reactive.WebFluxAutoConfiguration;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.WebFilter;
 import reactor.core.publisher.Mono;
+
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
+@SpringBootTest(classes = FileManagerDeleteControllerTest.Application.class,
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {"server.address=127.0.0.1", "spring.main.web-application-type=reactive",
+        "hsweb.webflux.response-wrapper.enabled=true"})
 class FileManagerDeleteControllerTest {
-    private final FileManager files = mock(FileManager.class);
-    private final FileManagerController controller = new FileManagerController(files, null, new FileProperties());
+    private static final String TEST_ACTOR = "X-Test-Actor";
+
+    @LocalServerPort
+    private int port;
+
+    @Autowired
+    private FileManager files;
+
+    @BeforeEach
+    void resetFileManager() {
+        reset(files);
+    }
 
     @Test
     void declaresFileManagerDeletePermission() throws Exception {
@@ -42,40 +76,79 @@ class FileManagerDeleteControllerTest {
 
     @Test
     void deniesAnonymousAndUsersWithoutDeletePermission() {
-        client(null).delete().uri("/file/file-id").exchange().expectStatus().isUnauthorized();
-        client(mock(Authentication.class)).delete().uri("/file/file-id").exchange().expectStatus().isForbidden();
+        client().delete().uri("/file/file-id").exchange()
+            .expectStatus().isUnauthorized().expectBody().jsonPath("$.status").isEqualTo(401);
+        client().delete().uri("/file/file-id").header(TEST_ACTOR, "reader").exchange()
+            .expectStatus().isForbidden().expectBody().jsonPath("$.status").isEqualTo(403);
         verifyNoInteractions(files);
     }
 
     @Test
-    void delegatesDeletionWithPermission() {
+    void delegatesDeletionWithPermissionAndReturnsEmptyNoContent() {
         when(files.delete("file-id")).thenReturn(Mono.empty());
-        client(fileManager()).delete().uri("/file/file-id").exchange().expectStatus().isNoContent();
+        client().delete().uri("/file/file-id").header(TEST_ACTOR, "manager").exchange()
+            .expectStatus().isNoContent().expectBody().isEmpty();
         verify(files).delete("file-id");
     }
 
     @Test
     void mapsMissingFileAndRejectsInvalidId() {
         when(files.delete("missing")).thenReturn(Mono.error(new BusinessException.NoStackTrace("error.file_not_found")));
-        var client = client(fileManager());
-        client.delete().uri("/file/missing").exchange().expectStatus().isNotFound();
-        client.delete().uri("/file/{id}", " ").exchange().expectStatus().isBadRequest();
+        client().delete().uri("/file/missing").header(TEST_ACTOR, "manager").exchange()
+            .expectStatus().isNotFound().expectBody().jsonPath("$.status").isEqualTo(404);
+        client().delete().uri("/file/{id}", " ").header(TEST_ACTOR, "manager").exchange()
+            .expectStatus().isBadRequest().expectBody().jsonPath("$.status").isEqualTo(400);
         verify(files).delete("missing");
         verifyNoMoreInteractions(files);
     }
 
-    private static Authentication fileManager() {
-        var authentication = mock(Authentication.class);
-        when(authentication.hasPermission(FileProperties.PERMISSION_ID, "delete")).thenReturn(true);
-        return authentication;
+    @Test
+    void wrapsOrdinaryControllerResponses() {
+        client().get().uri("/test/wrapped").exchange().expectStatus().isOk().expectBody()
+            .jsonPath("$.status").isEqualTo(200)
+            .jsonPath("$.result.value").isEqualTo("wrapped");
     }
 
-    private WebTestClient client(Authentication authentication) {
-        var builder = WebTestClient.bindToController(controller);
-        if (authentication != null) {
-            builder.webFilter((exchange, chain) -> chain.filter(exchange)
-                .contextWrite(context -> context.put(Authentication.class, authentication)));
+    private WebTestClient client() {
+        return WebTestClient.bindToServer().baseUrl("http://127.0.0.1:" + port).build();
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ImportAutoConfiguration({
+        ReactiveWebServerFactoryAutoConfiguration.class, WebFluxAutoConfiguration.class, HttpHandlerAutoConfiguration.class,
+        CodecsAutoConfiguration.class, JacksonAutoConfiguration.class
+    })
+    @Import({CommonWebFluxConfiguration.class, ErrorControllerAdvice.class, ControlController.class})
+    static class Application {
+        @Bean
+        FileManager fileManager() {
+            return mock(FileManager.class);
         }
-        return builder.build();
+
+        @Bean
+        FileManagerController fileManagerController(FileManager files) {
+            return new FileManagerController(files, null, new FileProperties());
+        }
+
+        @Bean
+        WebFilter testAuthentication() {
+            return (exchange, chain) -> {
+                String actor = exchange.getRequest().getHeaders().getFirst(TEST_ACTOR);
+                if (actor == null) {
+                    return chain.filter(exchange);
+                }
+                var authentication = mock(Authentication.class);
+                when(authentication.hasPermission(FileProperties.PERMISSION_ID, "delete")).thenReturn("manager".equals(actor));
+                return chain.filter(exchange).contextWrite(context -> context.put(Authentication.class, authentication));
+            };
+        }
+    }
+
+    @RestController
+    static class ControlController {
+        @GetMapping("/test/wrapped")
+        public Mono<Map<String, String>> wrapped() {
+            return Mono.just(Map.of("value", "wrapped"));
+        }
     }
 }

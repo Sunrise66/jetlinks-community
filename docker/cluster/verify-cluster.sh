@@ -21,13 +21,28 @@ while (( $# )); do
 done
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-for tool in docker curl jq sha256sum; do
+for tool in docker curl jq; do
     command -v "$tool" >/dev/null || fail "Missing command: $tool"
 done
+if ! command -v sha256sum >/dev/null && ! command -v shasum >/dev/null; then
+    fail "Missing SHA-256 tool: install sha256sum or shasum"
+fi
 [[ -f "$env_file" ]] || fail "Create $env_file from .env.example or pass --env-file"
 env_file="$(cd -- "$(dirname -- "$env_file")" && pwd)/$(basename -- "$env_file")"
 wait_seconds=${JETLINKS_VERIFY_WAIT_SECONDS:-180}
 [[ "$wait_seconds" =~ ^[1-9][0-9]{0,4}$ ]] || fail "JETLINKS_VERIFY_WAIT_SECONDS must be a positive integer"
+
+sha256_file() {
+    local output digest
+    if command -v sha256sum >/dev/null; then
+        output=$(sha256sum "$1") || return 1
+    else
+        output=$(shasum -a 256 "$1") || return 1
+    fi
+    read -r digest _ <<< "$output"
+    [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
 
 compose() {
     # Git Bash must keep container paths in Linux form for docker compose exec.
@@ -153,8 +168,8 @@ compose exec -T jetlinks-node-1 test -f "$container_path" || fail "Uploaded file
 compose exec -T jetlinks-node-2 test ! -e "$container_path" || fail "Test file already exists locally on node-2"
 
 api -o download.bin "$node_2/file/$file_id" || fail "Read on node-2"
-read -r source_digest _ < <(sha256sum probe.bin)
-read -r received_digest _ < <(sha256sum download.bin)
+source_digest=$(sha256_file probe.bin) || fail "Could not hash the uploaded file"
+received_digest=$(sha256_file download.bin) || fail "Could not hash the downloaded file"
 [[ "$source_digest" == "$received_digest" ]] || fail "Cross-node SHA256 mismatch"
 echo "PASS: node-1 upload, node-2 RPC download and SHA256"
 

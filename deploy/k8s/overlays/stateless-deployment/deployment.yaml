@@ -18,6 +18,8 @@ spec:
       labels:
         app.kubernetes.io/name: jetlinks
     spec:
+      # For a custom non-root image, set pod securityContext.runAsNonRoot: true
+      # and container securityContext.allowPrivilegeEscalation: false.
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
       topologySpreadConstraints:
