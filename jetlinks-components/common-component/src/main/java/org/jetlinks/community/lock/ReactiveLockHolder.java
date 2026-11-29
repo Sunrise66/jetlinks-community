@@ -35,10 +35,17 @@ package org.jetlinks.community.lock;
  */
 public class ReactiveLockHolder {
 
-    private static ReactiveLockManager lockManager = new DefaultReactiveLockManager();
+    private static final ReactiveLockManager LOCAL = new DefaultReactiveLockManager();
+    private static volatile ReactiveLockManager lockManager = LOCAL;
 
-    static void setup(ReactiveLockManager manager) {
+    public static synchronized void setup(ReactiveLockManager manager) {
         lockManager = manager;
+    }
+
+    public static synchronized void reset(ReactiveLockManager manager) {
+        if (lockManager == manager) {
+            lockManager = LOCAL;
+        }
     }
 
     /**
