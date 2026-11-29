@@ -58,9 +58,7 @@ easyorm:
 timescaledb:
     # 默认使用timescaledb来存储设备数据,如果使用mysql,需要设置为false或配置shared-spring为false以及r2dbc相关配置.
     enabled: true
-    shared-spring:
-    lifecycle:
-        timeout-per-shutdown-phase: 30s true # 默认共享spring的连接
+    shared-spring: true # 默认共享spring的连接
     #    r2dbc: # 这里仅支持timescaledb,请勿修改成其他数据库.
     #        url: r2dbc:postgresql://localhost:15432/jetlinks
     #        username: postgres

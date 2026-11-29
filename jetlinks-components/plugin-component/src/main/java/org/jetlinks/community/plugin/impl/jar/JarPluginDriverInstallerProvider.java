@@ -41,11 +41,15 @@ import reactor.core.scheduler.Schedulers;
 import java.io.File;
 import java.io.IOException;
 import java.net.URL;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.*;
 
 /**
@@ -112,9 +116,18 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
                 if (file.isFile()) {
                     return Mono.just(file);
                 }
-                return DataBufferUtils.write(fileManager.read(String.valueOf(fileId)), file.toPath(), CREATE_NEW, WRITE)
-                    .thenReturn(file)
-                    .doOnError(error -> file.delete());
+                return Mono.usingWhen(
+                    Mono.fromCallable(() -> Files.createTempFile(tempPath.toPath(), ".driver-", ".part")),
+                    temporary -> DataBufferUtils.write(fileManager.read(String.valueOf(fileId)), temporary, WRITE, TRUNCATE_EXISTING)
+                        .then(Mono.fromCallable(() -> {
+                            try {
+                                Files.move(temporary, file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING);
+                            } catch (AtomicMoveNotSupportedException unsupported) {
+                                Files.move(temporary, file.toPath(), REPLACE_EXISTING);
+                            }
+                            return file;
+                        }).subscribeOn(Schedulers.boundedElastic())),
+                    this::deletePartialDownload);
             }).subscribeOn(Schedulers.boundedElastic()).timeout(loadTimeout);
         }
         String location = Optional
@@ -152,6 +165,14 @@ public class JarPluginDriverInstallerProvider implements PluginDriverInstallerPr
                 .thenReturn(file);
         }
         return Mono.empty();
+    }
+
+    private Mono<Void> deletePartialDownload(Path temporary) {
+        return Mono.fromCallable(() -> Files.deleteIfExists(temporary))
+            .subscribeOn(Schedulers.boundedElastic())
+            .doOnError(error -> log.warn("Could not remove partial plugin download [{}]", temporary, error))
+            .onErrorComplete()
+            .then();
     }
 
     private Mono<PluginDriver> loadFromFile(PluginDriverConfig config,

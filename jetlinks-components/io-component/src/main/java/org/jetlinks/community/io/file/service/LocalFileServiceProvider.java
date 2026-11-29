@@ -16,11 +16,11 @@
 package org.jetlinks.community.io.file.service;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import io.netty.util.ReferenceCountUtil;
 import io.scalecube.services.annotations.ServiceMethod;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -47,7 +47,6 @@ import org.springframework.lang.Nullable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
-import reactor.util.context.Context;
 
 import java.io.*;
 import java.nio.channels.AsynchronousFileChannel;
@@ -61,9 +60,11 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -140,7 +141,10 @@ public class LocalFileServiceProvider implements FileServiceProvider {
                     .flatMap(service -> service.write(Flux.concat(
                             Mono.fromCallable(uploader::encode),
                             stream.map(ConverterUtils::convertBuffer))
-                        .doOnDiscard(ByteBuf.class, io.netty.util.ReferenceCountUtil::safeRelease)).single());
+                        .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease)
+                        .doOnDiscard(PooledDataBuffer.class, DataBufferUtils::release))
+                        .single()
+                        .timeout(properties.getShardingTimeout()));
             });
     }
 
@@ -355,6 +359,14 @@ public class LocalFileServiceProvider implements FileServiceProvider {
         private long length;
     }
 
+    private static final RedisScript<String> PREPARE_CLUSTER_SHARD = RedisScript.of("""
+        redis.call('HSETNX', KEYS[1], 'id', ARGV[1])
+        if redis.call('PTTL', KEYS[1]) < 0 then
+            redis.call('PEXPIRE', KEYS[1], ARGV[2])
+        end
+        return redis.call('HGET', KEYS[1], 'id')
+        """, String.class);
+
     static final RedisScript<Object> script = RedisScript.of(
         "local redisKey = KEYS[1] \n" +
             "local offsetKey = ARGV[1] \n" +
@@ -420,35 +432,25 @@ public class LocalFileServiceProvider implements FileServiceProvider {
                 }));
         }
 
-        @SuppressWarnings("all")
         private Mono<Long> doWrite(Flux<DataBuffer> stream) {
             return Mono
-                .<Long>create(sink -> {
-                    try {
-                        AsynchronousFileChannel channel = AsynchronousFileChannel
-                            .open(file, Sets.newHashSet(StandardOpenOption.WRITE, CREATE), null);
-                        sink.onDispose(() -> closeChannel(channel));
-                        AtomicLong ref = new AtomicLong();
-                        MessageDigest md5 = DigestUtils.getMd5Digest();
-                        MessageDigest sha256 = DigestUtils.getSha256Digest();
-                        DataBufferUtils
-                            .write(stream.map(buffer -> FileUtils.updateDigest(md5, FileUtils.updateDigest(sha256, buffer))), channel, offset)
-                            .subscribe(buffer -> {
-                                           ref.addAndGet(buffer.writePosition());
-                                           DataBufferUtils.release(buffer);
-                                       },
-                                       sink::error,
-                                       () -> {
-                                           response.setMd5(ByteBufUtil.hexDump(md5.digest()));
-                                           response.setSha256(ByteBufUtil.hexDump(sha256.digest()));
-                                           response.setLength(ref.get());
-                                           sink.success(ref.get());
-                                       },
-                                       Context.of(sink.contextView()));
-                    } catch (IOException ex) {
-                        sink.error(ex);
-                    }
-                })
+                .using(() -> AsynchronousFileChannel.open(file, StandardOpenOption.WRITE, CREATE), channel -> {
+                    AtomicLong written = new AtomicLong();
+                    MessageDigest md5 = DigestUtils.getMd5Digest();
+                    MessageDigest sha256 = DigestUtils.getSha256Digest();
+                    return DataBufferUtils
+                        .write(stream.map(buffer -> FileUtils.updateDigest(md5, FileUtils.updateDigest(sha256, buffer))), channel, offset)
+                        .doOnNext(buffer -> {
+                            written.addAndGet(buffer.writePosition());
+                            DataBufferUtils.release(buffer);
+                        })
+                        .then(Mono.fromSupplier(() -> {
+                            response.setMd5(ByteBufUtil.hexDump(md5.digest()));
+                            response.setSha256(ByteBufUtil.hexDump(sha256.digest()));
+                            response.setLength(written.get());
+                            return written.get();
+                        }));
+                }, LocalFileServiceProvider::closeChannel)
                 .subscribeOn(Schedulers.boundedElastic())
                 .as(MonoTracer.create(
                     "/file-sharding/uploading/" + chunkId,
@@ -484,11 +486,10 @@ public class LocalFileServiceProvider implements FileServiceProvider {
             response.setPath(path);
             hash = redis.opsForHash();
 
-            return hash
-                .putIfAbsent(redisKey, "id", fileId)
-                .flatMap(ignore -> hash.get(redisKey, "id"))
-                .doOnNext(id -> realFileId = id)
-                .then(newFile());
+            Mono<String> storedId = clustered
+                ? redis.execute(PREPARE_CLUSTER_SHARD, List.of(redisKey), List.of(fileId, Long.toString(OWNER_TTL.toMillis()))).next()
+                : hash.putIfAbsent(redisKey, "id", fileId).flatMap(ignore -> hash.get(redisKey, "id"));
+            return storedId.doOnNext(id -> realFileId = id).then(newFile());
         }
 
 
@@ -604,22 +605,34 @@ public class LocalFileServiceProvider implements FileServiceProvider {
 
         @Override
         public Flux<ShardingUploadResult> write(Flux<ByteBuf> stream) {
-
-            return stream
-                .switchOnFirst((signal, byteBufFlux) -> {
-                    if (signal.hasValue()) {
-                        ByteBuf buf = signal.get();
-                        ShardingUploader request = new ShardingUploader();
-                        try (var input = new io.netty.buffer.ByteBufInputStream(buf, true)) {
+            return Flux.defer(() -> {
+                var header = new AtomicReference<ShardingUploader>();
+                return stream
+                    .<ByteBuf>handle((buffer, sink) -> {
+                        if (header.get() != null) {
+                            sink.next(buffer);
+                            return;
+                        }
+                        var request = new ShardingUploader();
+                        try (var input = new io.netty.buffer.ByteBufInputStream(buffer, true)) {
                             request.readRequest(input);
                         } catch (IOException error) {
-                            return Flux.error(error);
+                            sink.error(error);
+                            return;
                         }
-                        return request.doSaveFile(byteBufFlux.skip(1).map(bufferFactory::wrap));
-                    } else {
-                        return Mono.empty();
-                    }
-                });
+                        header.set(request);
+                        // Release the real header before preparation can fail or be cancelled.
+                        sink.next(Unpooled.EMPTY_BUFFER);
+                    })
+                    .<ShardingUploadResult>switchOnFirst((signal, byteBufFlux) -> {
+                        if (signal.hasValue()) {
+                            return header.get().doSaveFile(byteBufFlux.skip(1).map(bufferFactory::wrap));
+                        }
+                        return signal.isOnError() ? Flux.error(signal.getThrowable()) : Flux.empty();
+                    })
+                    .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease)
+                    .doOnDiscard(PooledDataBuffer.class, DataBufferUtils::release);
+            });
         }
 
         @Override

@@ -216,6 +216,9 @@ class M2ClusterIntegrationTest {
         assertThrows(org.hswebframework.web.exception.BusinessException.class, () -> read(right, "plain.bin"));
 
         assertFalse(left.saveFile("upload-1", "file-a", "sharded.bin", 4, 0, bytes("AB")).block(WAIT).isComplete());
+        verify(redis).execute(any(RedisScript.class),
+            eq(List.of("jetlinks:cluster:{" + Cluster.name() + "}:file-uploading:upload-1")),
+            eq(List.of("file-a", Long.toString(Duration.ofHours(1).toMillis()))));
         var result = right.saveFile("upload-1", "file-b", "unused.bin", 4, 2, bytes("CD")).block(WAIT);
         assertTrue(result.isComplete());
         assertEquals("file-a", result.getFileId());
@@ -387,6 +390,11 @@ class M2ClusterIntegrationTest {
         when(redis.execute(any(RedisScript.class), anyList(), anyList())).thenAnswer(call -> {
             List<String> keys = call.getArgument(1);
             List<String> args = call.getArgument(2);
+            if (args.size() == 2) {
+                Map<String, String> chunks = sessions.computeIfAbsent(keys.get(0), ignored -> new ConcurrentHashMap<>());
+                chunks.putIfAbsent("id", args.get(0));
+                return Flux.just(chunks.get("id"));
+            }
             Map<String, String> chunks = sessions.get(keys.get(0));
             chunks.putIfAbsent(args.get(0), args.get(1));
             long size = chunks.entrySet().stream().filter(entry -> entry.getKey().startsWith("offset-"))
